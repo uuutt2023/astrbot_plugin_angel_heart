@@ -24,8 +24,7 @@ class DummyConfig(ConfigManager):
                 "context_compression": {
                     "max_conversation_tokens": 200,
                     "context_compression_threshold": 0.5,
-                    "content_retain_tokens": 80,
-                    "tool_retain_tokens": 40,
+                    "content_retain_tokens": 4000,
                     "forgetting_timeout": 0,
                 },
                 "timing": {},
@@ -40,7 +39,11 @@ class DummyConfig(ConfigManager):
 
 @pytest.fixture
 def ledger(tmp_path):
-    return ConversationLedger(DummyConfig(), tmp_path, astr_context=None)
+    lg = ConversationLedger(DummyConfig(), tmp_path, astr_context=None)
+    try:
+        yield lg
+    finally:
+        lg.close()
 
 
 def _png_bytes(color="red"):
@@ -49,8 +52,8 @@ def _png_bytes(color="red"):
     return buf.getvalue()
 
 
-def _cache_path(ledger, chat_id=CHAT_ID, color="red"):
-    dhash = ledger.image_cache.put(chat_id, _png_bytes(color))
+async def _cache_path(ledger, chat_id=CHAT_ID, color="red"):
+    dhash = await ledger.image_cache.put(chat_id, _png_bytes(color))
     return str(ledger.image_cache.get_cached_path(chat_id, dhash))
 
 
@@ -91,79 +94,84 @@ def _organize(ledger, keep_from_timestamp):
         ledger.organize_on_group_enter(CHAT_ID, keep_from_timestamp=keep_from_timestamp)
         is True
     )
+    # 删除在媒体执行域异步完成，等它跑完再断言磁盘状态
+    ledger.image_cache.drain()
 
 
 def _summary_message(ledger):
+    """取账本里第一条带图片的消息。
+
+    滑动窗口不再生成摘要：图片消息如果还在窗口内，就原样保留，
+    路径跟着消息走。
+    """
     messages = ledger.get_all_messages(CHAT_ID)
     assert messages
-    head = messages[0]
-    assert head.get("kind") == "context_summary"
-    return head
+    for msg in messages:
+        if ledger._collect_message_image_refs([msg]):
+            return msg
+    raise AssertionError("窗口内没有带图片的消息")
 
 
 class TestSummaryKeepsImagePath:
-    def test_folded_image_path_appears_in_summary(self, ledger):
-        cache_path = _cache_path(ledger)
+    @pytest.mark.asyncio
+    async def test_image_message_in_window_keeps_path(self, ledger):
+        """图片消息留在窗口内时，路径挂在消息上，能被引用收集到。"""
+        cache_path = await _cache_path(ledger)
         ledger._get_or_create_ledger(CHAT_ID)["messages"] = [
             _image_message(1, cache_path),
             _text_message(2, "继续聊"),
         ]
 
-        _organize(ledger, keep_from_timestamp=2.0)
+        msgs = ledger.get_all_messages(CHAT_ID)
+        refs = []
+        for msg in msgs:
+            refs.extend(ledger._collect_message_image_refs([msg]))
+        assert cache_path in refs
 
-        summary = _summary_message(ledger)
-        assert cache_path in summary["content"]
-
-    def test_summary_message_holds_image_refs(self, ledger):
-        cache_path = _cache_path(ledger)
+    @pytest.mark.asyncio
+    async def test_cached_file_survives_cleanup(self, ledger):
+        cache_path = await _cache_path(ledger)
         ledger._get_or_create_ledger(CHAT_ID)["messages"] = [
             _image_message(1, cache_path),
             _text_message(2, "继续聊"),
         ]
 
-        _organize(ledger, keep_from_timestamp=2.0)
-
-        summary = _summary_message(ledger)
-        assert cache_path in summary.get("image_refs", [])
-
-    def test_cached_file_survives_cleanup(self, ledger):
-        cache_path = _cache_path(ledger)
-        ledger._get_or_create_ledger(CHAT_ID)["messages"] = [
-            _image_message(1, cache_path),
-            _text_message(2, "继续聊"),
-        ]
-
-        _organize(ledger, keep_from_timestamp=2.0)
+        ledger._cleanup_unreferenced_media_cache(CHAT_ID)
+        ledger.image_cache.drain()
 
         from pathlib import Path
 
         assert Path(cache_path).exists()
 
-    def test_unreferenced_file_still_removed(self, ledger):
+    @pytest.mark.asyncio
+    async def test_unreferenced_file_still_removed(self, ledger):
         """没被任何消息引用的缓存文件照旧清理，保留逻辑不扩大范围。"""
         from pathlib import Path
 
-        cache_path = _cache_path(ledger)
+        cache_path = await _cache_path(ledger)
         ledger._get_or_create_ledger(CHAT_ID)["messages"] = [
             _text_message(1, "只有文字"),
             _text_message(2, "继续聊"),
         ]
 
-        _organize(ledger, keep_from_timestamp=2.0)
+        ledger._cleanup_unreferenced_media_cache(CHAT_ID)
+        ledger.image_cache.drain()
 
         assert not Path(cache_path).exists()
 
-    def test_second_organize_inherits_refs(self, ledger):
-        cache_path = _cache_path(ledger)
+    @pytest.mark.asyncio
+    async def test_image_evicted_from_window_is_cleaned(self, ledger):
+        """图片消息滑出窗口后，文件跟着清理——滑动窗口不再为旧图保底。"""
+        cache_path = await _cache_path(ledger)
         ledger._get_or_create_ledger(CHAT_ID)["messages"] = [
             _image_message(1, cache_path),
             _text_message(2, "继续聊"),
         ]
-        _organize(ledger, keep_from_timestamp=2.0)
 
-        ledger.add_message(CHAT_ID, _text_message(3, "再聊一句"), should_prune=False)
-        _organize(ledger, keep_from_timestamp=3.0)
+        # 触发点之后没有图片，图片被挤出窗口
+        assert ledger.organize_on_group_enter(CHAT_ID, keep_from_timestamp=2.0) is True
+        ledger.image_cache.drain()
 
-        summary = _summary_message(ledger)
-        assert cache_path in summary["content"]
-        assert cache_path in summary.get("image_refs", [])
+        from pathlib import Path
+
+        assert not Path(cache_path).exists()

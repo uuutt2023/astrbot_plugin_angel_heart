@@ -4,6 +4,8 @@ AngelHeart 插件 - 配置管理器
 支持新版嵌套 object 结构，兼容旧版扁平结构读取。
 """
 
+import math
+
 from astrbot.api import logger
 
 
@@ -35,6 +37,17 @@ class ConfigManager:
         # 视图内缓存本群绑定的模板覆盖值：
         # 一次决策会读十几个分组字段，逐个解析绑定是重复劳动。
         self._override = None
+        # 配置版本：热保存后递增，派生状态按它判断是否需要重建
+        self._revision = 0
+
+    @property
+    def revision(self) -> int:
+        """配置版本号。热保存后由 mark_changed() 递增。"""
+        return self._revision
+
+    def mark_changed(self) -> None:
+        """标记配置已变更，让持有派生状态的组件下一轮重建。"""
+        self._revision += 1
 
     def attach_profile_store(self, profile_store) -> None:
         """挂载群聊配置模板存储；重复挂载会替换旧引用。"""
@@ -54,11 +67,14 @@ class ConfigManager:
         记 warning 暴露调用方漏传问题（不抛异常，避免打断运行时）。
         """
         if not chat_id:
-            logger.warning("AngelHeart: for_chat 收到空 chat_id，本次读取将回退全局配置，请检查调用方是否漏传")
+            logger.warning(
+                "AngelHeart: for_chat 收到空 chat_id，本次读取将回退全局配置，请检查调用方是否漏传"
+            )
         view = ConfigManager(self._config)
         view._profile_store = self._profile_store
         view._prompt_settings = self._prompt_settings
         view._active_chat_id = str(chat_id or "")
+        view._revision = self._revision
         return view
 
     def _resolved_override(self) -> dict:
@@ -253,11 +269,36 @@ class ConfigManager:
 
     @property
     def block_unapproved_wake_non_command(self) -> bool:
-        return self._get_grouped("wake_interaction", "block_unapproved_wake_non_command", False)
+        return self._get_grouped(
+            "wake_interaction", "block_unapproved_wake_non_command", False
+        )
 
     @property
     def alias(self) -> str:
         return self._get_grouped("wake_interaction", "alias", "AngelHeart")
+
+    @property
+    def ignored_sender_ids(self) -> list[str]:
+        """不触发群聊处理的发送者账号；账号统一按字符串匹配。"""
+        values = self._get_grouped("wake_interaction", "ignored_sender_ids", [])
+        if not isinstance(values, list):
+            return []
+        return [
+            str(value).strip()
+            for value in values
+            if value is not None and str(value).strip()
+        ]
+
+    @property
+    def alias_wake_cooldown_seconds(self) -> float:
+        """昵称唤醒间隔（秒）；零、负数或无效值关闭冷却。"""
+        try:
+            seconds = float(
+                self._get_grouped("wake_interaction", "alias_wake_cooldown_seconds", 1)
+            )
+        except (TypeError, ValueError):
+            return 0.0
+        return seconds if math.isfinite(seconds) and seconds > 0 else 0.0
 
     @property
     def slap_words(self) -> str:
@@ -295,7 +336,9 @@ class ConfigManager:
 
     @property
     def takeover_private_chat_context(self) -> bool:
-        return self._get_grouped("access_control", "takeover_private_chat_context", False)
+        return self._get_grouped(
+            "access_control", "takeover_private_chat_context", False
+        )
 
     # ========== 系统提示词 ==========
 
@@ -322,11 +365,15 @@ class ConfigManager:
 
     @property
     def max_conversation_tokens(self) -> int:
-        return self._get_grouped("context_compression", "max_conversation_tokens", 100000)
+        return self._get_grouped(
+            "context_compression", "max_conversation_tokens", 100000
+        )
 
     @property
     def context_compression_threshold(self) -> float:
-        return self._get_grouped("context_compression", "context_compression_threshold", 0.82)
+        return self._get_grouped(
+            "context_compression", "context_compression_threshold", 0.82
+        )
 
     @property
     def context_content_retain_tokens(self) -> int:
@@ -335,13 +382,6 @@ class ConfigManager:
         if isinstance(grp, dict) and "content_retain_tokens" in grp:
             return grp["content_retain_tokens"]
         return self._config.get("context_content_retain_tokens", 10000)
-
-    @property
-    def context_tool_retain_tokens(self) -> int:
-        grp = self._config.get("context_compression")
-        if isinstance(grp, dict) and "tool_retain_tokens" in grp:
-            return grp["tool_retain_tokens"]
-        return self._config.get("context_tool_retain_tokens", 10000)
 
     @property
     def context_forgetting_timeout(self) -> int:
@@ -360,6 +400,14 @@ class ConfigManager:
     def strip_period_before_newline(self) -> bool:
         return self._get_grouped("output_rewrite", "strip_period_before_newline", False)
 
+    @property
+    def long_text_image_enabled(self) -> bool:
+        return self._get_grouped("output_rewrite", "long_text_image_enabled", True)
+
+    @property
+    def long_text_image_threshold(self) -> int:
+        return self._get_grouped("output_rewrite", "long_text_image_threshold", 800)
+
     # ========== 工具方法 ==========
 
     def get_config_summary(self) -> dict:
@@ -369,17 +417,17 @@ class ConfigManager:
                 "assistant_debounce_time": self.assistant_debounce_time,
                 "secretary_debounce_time": self.secretary_debounce_time,
                 "accelerate_debounce_time": self.accelerate_debounce_time,
-                "cache_expiry": self.cache_expiry,
                 "observation_timeout": self.observation_timeout,
             },
             "context_compression": {
                 "max_conversation_tokens": self.max_conversation_tokens,
                 "context_content_retain_tokens": self.context_content_retain_tokens,
-                "context_tool_retain_tokens": self.context_tool_retain_tokens,
                 "context_forgetting_timeout": self.context_forgetting_timeout,
             },
             "wake_interaction": {
                 "alias": self.alias,
+                "ignored_sender_ids": self.ignored_sender_ids,
+                "alias_wake_cooldown_seconds": self.alias_wake_cooldown_seconds,
                 "enter_on_mention_only": self.enter_on_mention_only,
                 "force_reply_when_summoned": self.force_reply_when_summoned,
             },

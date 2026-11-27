@@ -14,7 +14,7 @@ from .utils.message_hits import (
 
 # 上下文整理产出的摘要消息以 user 角色存在账本里，但它不是任何人说的话，
 # 任何「扫描用户消息」的判断都必须把它排除。
-SUMMARY_MESSAGE_KINDS = ("context_summary", "summary_context", "context_compaction")
+SUMMARY_MESSAGE_KINDS = ("context_summary",)
 
 
 def _is_summary_message(msg: Dict) -> bool:
@@ -120,7 +120,14 @@ class StatusChecker:
             return None
 
     def _get_latest_user_message(self, chat_id: str) -> Optional[Dict]:
-        """获取最新的用户消息（过滤 assistant/tool/system）"""
+        """获取账本里最新的用户消息（过滤 assistant/tool/system）。
+
+        这是**账本视角**的最新 user，不是当前轮输入。当前轮消息走
+        `req.prompt` / `event.message_str`，不经过账本压缩，也不靠这个函数取。
+
+        压缩不会让它取错：整理永远保留最近的消息，当前轮一定在当前块里，
+        所以取到的仍是同一条，只是可能被折成历史条目（正文截断）。
+        """
         try:
             ledger = self.angel_context.conversation_ledger
             all_messages = ledger.get_all_messages(chat_id)
@@ -251,8 +258,10 @@ class StatusChecker:
             if isinstance(metadata, dict) and "hits" in metadata:
                 if metadata_has_hit(metadata, "at_self"):
                     return True
-                if self._alias_detection_enabled(chat_id) and metadata_has_hit(metadata, "alias"):
-                    return True
+                if self._alias_detection_enabled(chat_id) and metadata_has_hit(
+                    metadata, "alias"
+                ):
+                    return self._accept_alias_wake(event, chat_id)
                 return False
 
             # 兜底：当前事件组件上直接判定，不使用 outline
@@ -271,7 +280,9 @@ class StatusChecker:
                     qq = getattr(component, "qq", None)
                     if qq is None:
                         continue
-                    if str(qq) == self_id and ("At" in cls_name or "at" in cls_name.lower()):
+                    if str(qq) == self_id and (
+                        "At" in cls_name or "at" in cls_name.lower()
+                    ):
                         return True
             except Exception:
                 pass
@@ -284,13 +295,38 @@ class StatusChecker:
                 body_text = ""
             if not body_text:
                 try:
-                    body_text = extract_plain_body_from_components(event.get_messages() or [])
+                    body_text = extract_plain_body_from_components(
+                        event.get_messages() or []
+                    )
                 except Exception:
                     body_text = ""
-            return self._detect_wake_word(body_text, chat_id)
+            return self._detect_wake_word(
+                body_text, chat_id
+            ) and self._accept_alias_wake(event, chat_id)
         except Exception as e:
             logger.debug(f"AngelHeart: 当前事件点名判定失败: {e}")
             return False
+
+    def _accept_alias_wake(self, event, chat_id: str) -> bool:
+        """同群首次昵称唤醒占用冷却；重复读取本事件不再次计时。"""
+        parts = chat_id.split(":")
+        if len(parts) >= 3 and parts[1] == "FriendMessage":
+            return True
+        seconds = self.config_manager.for_chat(chat_id).alias_wake_cooldown_seconds
+        if seconds <= 0:
+            return True
+
+        with self.angel_context.alias_wake_lock:
+            accepted = event.get_extra("angelheart_alias_wake_accepted", None)
+            if isinstance(accepted, bool):
+                return accepted
+            now = time.monotonic()
+            previous = self.angel_context.last_alias_wake_time.get(chat_id)
+            accepted = previous is None or now - previous >= seconds
+            if accepted:
+                self.angel_context.last_alias_wake_time[chat_id] = now
+            event.set_extra("angelheart_alias_wake_accepted", accepted)
+            return accepted
 
     def _is_silenced(self, chat_id: str) -> bool:
         """检查是否处于闭嘴状态"""
@@ -301,10 +337,7 @@ class StatusChecker:
     def _alias_detection_enabled(self, chat_id: str) -> bool:
         """点名昵称检测是否启用。"""
         cm = self.config_manager.for_chat(chat_id)
-        return bool(
-            cm.enter_on_mention_only
-            or cm.force_reply_when_summoned
-        )
+        return bool(cm.enter_on_mention_only or cm.force_reply_when_summoned)
 
     def _detect_wake_word(self, message_content: str, chat_id: str) -> bool:
         """检测正文中是否包含点名昵称（大小写不敏感）。"""
@@ -319,95 +352,96 @@ class StatusChecker:
         normalized = message_content.casefold()
         return any(alias.casefold() in normalized for alias in aliases)
 
-    def get_leave_reply_trigger(self, chat_id: str) -> str:
+    def get_leave_reply_trigger(
+        self, chat_id: str, *, message_id: Optional[str] = None
+    ) -> str:
         """返回当前离场消息应触发的一次性回复类型；无触发时返回空字符串。"""
         try:
             if self.angel_context.is_leave_reply_in_cooldown(chat_id):
                 return ""
             cm = self.config_manager.for_chat(chat_id)
-            if (
-                cm.leave_echo_reply
-                and self._detect_echo_chamber(chat_id)
+            if cm.leave_echo_reply and self._detect_echo_chamber(
+                chat_id, message_id=message_id
             ):
                 return "echo_chamber"
-            if (
-                cm.leave_dense_reply
-                and self._detect_dense_conversation(chat_id)
-            ):
+            if cm.leave_dense_reply and self._detect_dense_conversation(chat_id):
                 return "dense_conversation"
         except Exception as e:
             logger.debug(f"AngelHeart[{chat_id}]: 离场应答检测失败: {e}")
         return ""
 
-    def _detect_echo_chamber(self, chat_id: str) -> bool:
-        """
-        检测复读行为 - 统计窗口内相同内容的纯文字消息数量
+    @staticmethod
+    def _echo_message_text(message: Dict) -> str:
+        """Read only actual user text; summaries and nontext placeholders do not count."""
+        if (
+            message.get("role") != "user"
+            or _is_summary_message(message)
+            or message.get("echo_eligible") is False
+        ):
+            return ""
+        content = message.get("content", "")
+        if isinstance(content, list):
+            if not content or any(
+                not isinstance(part, dict)
+                or part.get("type") != "text"
+                or not isinstance(part.get("text"), str)
+                for part in content
+            ):
+                return ""
+            content = "".join(part["text"] for part in content)
+        return content.strip() if isinstance(content, str) else ""
 
-        Returns:
-            bool: True if echo chamber detected
-        """
+    def _detect_echo_chamber(
+        self, chat_id: str, *, message_id: Optional[str] = None
+    ) -> bool:
+        """Count matching sources within the window, bounded by the triggering event."""
         try:
-            # 直接从 ConversationLedger 获取最近消息
             all_messages = self.angel_context.conversation_ledger.get_all_messages(
                 chat_id
             )
-            if len(all_messages) < 3:
+            requested_id = str(message_id or "") if message_id is not None else None
+            if requested_id == "":
                 return False
-
-            # 统计窗口内每个纯文字内容的出现次数
+            target_index = None
+            for index in range(len(all_messages) - 1, -1, -1):
+                message = all_messages[index]
+                if message.get("role") != "user" or _is_summary_message(message):
+                    continue
+                identity = str(
+                    message.get("source_message_id", message.get("message_id", ""))
+                    or ""
+                )
+                if requested_id is None or identity == requested_id:
+                    target_index = index
+                    break
+            if target_index is None:
+                return False
+            target = all_messages[target_index]
+            text = self._echo_message_text(target)
+            if not text:
+                return False
             cm = self.config_manager.for_chat(chat_id)
-            threshold = cm.echo_detection_threshold
-            content_count = {}  # content -> count
-            window = cm.echo_detection_window
-            cutoff_time = time.time() - window
-
-            for msg in all_messages:
-                if msg.get("role") != "user":
+            cutoff_time = time.time() - cm.echo_detection_window
+            if target.get("timestamp", 0) < cutoff_time:
+                return False
+            count = 0
+            seen = set()
+            for message in reversed(all_messages[: target_index + 1]):
+                if message.get("role") != "user" or _is_summary_message(message):
                     continue
-
-                # 检查时间窗口
-                if msg.get("timestamp", 0) < cutoff_time:
+                if self._echo_message_text(message) != text:
                     continue
-
-                # 先检查是否为纯文字消息（不包含图片）
-                content = msg.get("content", "")
-                if isinstance(content, list):
-                    # 检查是否包含图片
-                    has_image = any(
-                        item.get("type") == "image_url"
-                        for item in content
-                        if isinstance(item, dict)
-                    )
-                    if has_image:
-                        continue  # 跳过包含图片的消息
-
-                    # 提取纯文字内容
-                    text_parts = []
-                    for item in content:
-                        if isinstance(item, dict) and item.get("type") == "text":
-                            text_parts.append(item.get("text", ""))
-                    content = "".join(text_parts)
-
-                content = str(content).strip()
-
-                if not content:
+                identity = str(
+                    message.get("source_message_id", message.get("message_id", ""))
+                    or ""
+                )
+                if identity and identity in seen:
                     continue
-
-                # 统计内容出现次数
-                if content not in content_count:
-                    content_count[content] = 0
-                content_count[content] += 1
-
-            # 检查是否有内容出现次数达到阈值
-            for content, count in content_count.items():
-                if count >= threshold:
-                    logger.debug(
-                        f"AngelHeart[{chat_id}]: 检测到复读行为 - 内容: '{content}', 出现次数: {count}"
-                    )
-                    return True
-
-            return False
-
+                if identity:
+                    seen.add(identity)
+                if message.get("timestamp", 0) >= cutoff_time:
+                    count += 1
+            return count >= max(1, int(cm.echo_detection_threshold))
         except Exception as e:
             logger.debug(f"AngelHeart[{chat_id}]: 复读检测失败: {e}")
             return False

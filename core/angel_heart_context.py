@@ -5,6 +5,7 @@ AngelHeart 插件 - 全局上下文管理器
 
 import time
 import asyncio
+import threading
 from typing import Dict, Optional, Any
 
 from astrbot.api import logger
@@ -15,6 +16,7 @@ from ..core.angel_heart_status import AngelHeartStatus, StatusTransitionManager
 from ..core.proactive_manager import ProactiveManager
 from ..core.debounce_manager import DebounceManager
 from ..core.work_ledger import WorkLedger
+from ..core.request_ring import RequestRing
 
 
 class AngelHeartContext:
@@ -45,6 +47,9 @@ class AngelHeartContext:
         # 时序控制
         self.last_analysis_time: Dict[str, float] = {}  # chat_id -> 上次分析时间
         self.silenced_until: Dict[str, float] = {}  # chat_id -> 闭嘴结束时间
+        # 昵称唤醒冷却使用单调时钟；不随在场超时或防抖清理重置。
+        self.last_alias_wake_time: Dict[str, float] = {}
+        self.alias_wake_lock = threading.Lock()
 
         # 离场应答冷却：一次性回复后，短时间内不再因复读或密集聊天触发回复。
         self.leave_reply_cooldown_until: Dict[str, float] = {}
@@ -59,6 +64,9 @@ class AngelHeartContext:
 
         # 助理工作账本：正在/已经处理哪一套活
         self.work_ledger = WorkLedger()
+
+        # 最近若干次请求的摘要快照：秘书与助理共用一条按会话的环形队列，只在内存
+        self.request_ring = RequestRing()
 
         # 群聊调度：助理防抖与巡检（旧单槽门锁已退役）
         self.debounce_manager = DebounceManager(config_manager, work_ledger=self.work_ledger)
@@ -94,11 +102,14 @@ class AngelHeartContext:
 
         self.last_analysis_time.clear()
         self.silenced_until.clear()
+        with self.alias_wake_lock:
+            self.last_alias_wake_time.clear()
         self.leave_reply_cooldown_until.clear()
         self.current_states.clear()
         self.status_transition_manager.status_start_times.clear()
         self.work_ledger.clear()
-        self.conversation_ledger.close()
+        # 媒体执行域收尾会等待进行中的文件任务，放到线程里做，不卡事件循环
+        await asyncio.to_thread(self.conversation_ledger.close)
 
     # ========== 时序控制 ==========
 
@@ -223,7 +234,7 @@ class AngelHeartContext:
 
     def start_leave_reply_cooldown(self, chat_id: str) -> None:
         """离场应答成功发送后，启动下一次离场应答的冷却。"""
-        cooldown_duration = self.config_manager.leave_reply_cooldown_duration
+        cooldown_duration = self.config_manager.for_chat(chat_id).leave_reply_cooldown_duration
         self.leave_reply_cooldown_until[chat_id] = time.time() + cooldown_duration
         logger.info(
             f"AngelHeart[{chat_id}]: 离场应答进入冷却期，冷却时间 {cooldown_duration} 秒"

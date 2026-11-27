@@ -6,11 +6,13 @@ AngelHeart 插件 - 前台角色 (FrontDesk)
 import asyncio
 import base64
 import copy
+import inspect
 import json
 import os
 import re
 import time
 import uuid
+from collections import Counter
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
@@ -28,8 +30,9 @@ from ..core.utils import partition_dialogue_raw, format_final_prompt
 from ..core.image_processor import ImageProcessor
 
 from ..core.fishing_direct_reply import FishingDirectReply
-from ..core.message_processor import MessageProcessor
+from ..core.message_processor import MessageProcessor, ensure_tool_call_pairing
 from ..core.utils.content_utils import convert_content_to_string
+from ..core.utils.reply_metadata import normalize_reply_targets
 from ..core.utils.message_hits import (
     build_message_metadata,
     extract_plain_body_from_components,
@@ -37,7 +40,12 @@ from ..core.utils.message_hits import (
     parse_pipe_phrases,
     parse_space_phrases,
 )
-from ..core.utils.message_utils import serialize_content_parts
+from ..core.utils.message_utils import (
+    message_dedup_key,
+    normalize_history_tool_pairs,
+    retain_complete_history_blocks,
+    serialize_content_parts,
+)
 
 
 def _scale_limit_by_confidence(limit: int, confidence: float) -> int:
@@ -59,7 +67,6 @@ from ..core.angel_heart_status import AngelHeartStatus, StatusChecker
 from ..core.debounce_manager import PROCESS, KILL
 
 
-
 class FrontDesk:
     """
     前台角色 - 专注的消息接收与缓存员
@@ -71,6 +78,17 @@ class FrontDesk:
     MAX_TEXT_FILE_BYTES = 100 * 1024
     MAX_IMAGE_SOURCE_BYTES = 20 * 1024 * 1024
     BLANK_SENDER_NAME = "空白"
+
+    # 引用目标协议：只提示编号用法，不改人格，不注入秘书决策
+    QUOTE_INSTRUCTION = (
+        "<引用说明>\n"
+        "需要引用上面某一条具体消息时，在正文最前面写 [#编号]，例如 [#3] 你要说的话。\n"
+        "编号就是每条消息开头 # 后面的数字。\n"
+        "只是顺着话题继续说，不要写。\n"
+        "不要写不存在的编号。\n"
+        "</引用说明>"
+    )
+    QUOTE_SUPPORTED_PLATFORM = "aiocqhttp"
 
     # OneBot 群成员角色 → 展示标签
     SENDER_ROLE_LABELS = {
@@ -118,6 +136,11 @@ class FrontDesk:
 
         # 来源登记（见过的人群/私聊，供 WebUI 认群）；由 main.py 注入
         self.chat_sources = None
+
+        # 冷启动补种的幂等标记：同一会话在本次进程生命周期内只补一次。
+        # 账本是内存态，重启即丢，所以进程重启后这个集合也清空，正好对应
+        # 「重启失忆 → 重新补一次」的语义，不需要额外的失效逻辑。
+        self._supplemented_chats: set[str] = set()
 
         # 最近决策存储（每群最近一条，供 WebUI 状态栏）；由 main.py 注入
         self.last_decisions = None
@@ -206,7 +229,9 @@ class FrontDesk:
         return path
 
     def _get_file_component_name(self, component: File) -> str:
-        file_path = self._normalize_local_file_path(getattr(component, "file_", None) or "")
+        file_path = self._normalize_local_file_path(
+            getattr(component, "file_", None) or ""
+        )
         file_url = getattr(component, "url", None) or ""
         return (
             getattr(component, "name", None)
@@ -216,7 +241,9 @@ class FrontDesk:
         )
 
     async def _read_image_component_bytes(self, component: Image) -> tuple[bytes, str]:
-        source_ref = getattr(component, "url", None) or getattr(component, "file", None) or ""
+        source_ref = (
+            getattr(component, "url", None) or getattr(component, "file", None) or ""
+        )
         try:
             local_path = await component.convert_to_file_path()
             local_path = self._normalize_local_file_path(local_path)
@@ -238,13 +265,15 @@ class FrontDesk:
 
         return b"", source_ref
 
-    async def _build_cached_image_item(self, chat_id: str, component: Image) -> dict | None:
+    async def _build_cached_image_item(
+        self, chat_id: str, component: Image
+    ) -> dict | None:
         raw_bytes, source_ref = await self._read_image_component_bytes(component)
         if not raw_bytes:
             return None
 
         image_cache = self.context.conversation_ledger.image_cache
-        dhash = image_cache.put(chat_id, raw_bytes)
+        dhash = await image_cache.put(chat_id, raw_bytes)
         if dhash:
             cache_path = str(image_cache.get_cached_path(chat_id, dhash))
             return {
@@ -269,7 +298,9 @@ class FrontDesk:
         }
 
     async def _resolve_file_component_path(self, component: File) -> str:
-        file_path = self._normalize_local_file_path(getattr(component, "file_", None) or "")
+        file_path = self._normalize_local_file_path(
+            getattr(component, "file_", None) or ""
+        )
         if file_path and os.path.exists(file_path):
             return os.path.abspath(file_path)
 
@@ -287,7 +318,9 @@ class FrontDesk:
         name = self._get_file_component_name(component)
         ext = Path(name).suffix.lower()
         if ext not in self.SUPPORTED_TEXT_FILE_EXTENSIONS:
-            logger.debug(f"AngelHeart[{chat_id}]: 不支持的文件类型 {ext}，已跳过: {name}")
+            logger.debug(
+                f"AngelHeart[{chat_id}]: 不支持的文件类型 {ext}，已跳过: {name}"
+            )
             return {"type": "text", "text": f"[不支持的文件类型: {name}]"}
 
         local_path = await self._resolve_file_component_path(component)
@@ -300,10 +333,12 @@ class FrontDesk:
             return {"type": "text", "text": f"[文件已失效: {name}]"}
 
         if size > self.MAX_TEXT_FILE_BYTES:
-            logger.debug(f"AngelHeart[{chat_id}]: 文本文件过大({size}bytes)，已跳过: {name}")
+            logger.debug(
+                f"AngelHeart[{chat_id}]: 文本文件过大({size}bytes)，已跳过: {name}"
+            )
             return {"type": "text", "text": f"[文件过大，不支持: {name}]"}
 
-        cached_path = self.context.conversation_ledger.image_cache.put_text_file(
+        cached_path = await self.context.conversation_ledger.image_cache.put_text_file(
             chat_id,
             local_path,
             name,
@@ -347,9 +382,14 @@ class FrontDesk:
                 text_parts.append(component.text)
             elif isinstance(component, At):
                 # @消息的显示名也是消息内容的一部分，人类看到的就是 "@昵称"
-                name = getattr(component, "name", None) or getattr(component, "display", None) or ""
+                name = (
+                    getattr(component, "name", None)
+                    or getattr(component, "display", None)
+                    or ""
+                )
                 if name:
-                    text_parts.append(f"@{name}")
+                    # 补空格，避免昵称和正文粘成一段看不出边界
+                    text_parts.append(f"@{name} ")
             elif isinstance(component, File):
                 file_name = self._get_file_component_name(component)
                 if file_name:
@@ -368,9 +408,17 @@ class FrontDesk:
         if text_content:
             content_list.append({"type": "text", "text": text_content})
 
-        # 3. 处理图片与文件组件
+        # 3. 处理图片与文件组件。
+        # 未接管上下文的会话只记文本占位：图片下载与转述是主要开销，缓存还会在
+        # URL 过期后变成喂给模型的失效内容，而这份历史本来也没有重写消费方。
+        collect_media = self._collect_media(chat_id)
         for component in message_chain:
             if isinstance(component, Image):
+                if not collect_media:
+                    # outline 对纯图片消息本身就是「[图片]」，别重复追加
+                    if "[图片]" not in text_content:
+                        content_list.append({"type": "text", "text": "[图片]"})
+                    continue
                 try:
                     item = await self._build_cached_image_item(chat_id, component)
                     if item:
@@ -379,14 +427,26 @@ class FrontDesk:
                         content_list.append({"type": "text", "text": "[图片处理失败]"})
                 except Exception as e:
                     original_url = component.url or component.file or "未知URL"
-                    logger.debug(f"AngelHeart[{chat_id}]: 图片处理跳过，URL: {original_url}, 原因: {str(e)[:100]}")
+                    logger.debug(
+                        f"AngelHeart[{chat_id}]: 图片处理跳过，URL: {original_url}, 原因: {str(e)[:100]}"
+                    )
 
             elif isinstance(component, File):
+                if not collect_media:
+                    # 只留文件名，不读文件正文：正文要下载并缓存拷贝，正是这里要省的
+                    continue
                 try:
-                    content_list.append(await self._build_cached_file_text_item(chat_id, component))
+                    content_list.append(
+                        await self._build_cached_file_text_item(chat_id, component)
+                    )
                 except Exception as e:
                     logger.debug(f"AngelHeart[{chat_id}]: File 组件处理异常: {e}")
-                    content_list.append({"type": "text", "text": f"[文件处理异常: {getattr(component, 'name', '')}]"})
+                    content_list.append(
+                        {
+                            "type": "text",
+                            "text": f"[文件处理异常: {getattr(component, 'name', '')}]",
+                        }
+                    )
 
         # 4. 如果没有内容，创建一个空文本
         if not content_list:
@@ -404,13 +464,20 @@ class FrontDesk:
                     is_at_self = True
                     break
                 # 引用自己发的消息视为点名（QQ 上比 @ 更常用的召唤方式）
-                if isinstance(component, Reply) and str(component.sender_id or "") == self_id:
+                if (
+                    isinstance(component, Reply)
+                    and str(component.sender_id or "") == self_id
+                ):
                     is_at_self = True
                     break
                 # 兼容非 strict At 类型
                 qq = getattr(component, "qq", None)
                 cls_name = component.__class__.__name__
-                if qq is not None and str(qq) == self_id and ("At" in cls_name or "at" in cls_name.lower()):
+                if (
+                    qq is not None
+                    and str(qq) == self_id
+                    and ("At" in cls_name or "at" in cls_name.lower())
+                ):
                     is_at_self = True
                     break
         except Exception:
@@ -436,6 +503,10 @@ class FrontDesk:
 
         new_message = {
             "role": "user",
+            "echo_eligible": bool(body_text.strip())
+            and all(
+                isinstance(component, (Plain, Reply)) for component in message_chain
+            ),
             "content": content_list,  # 标准多模态列表
             "sender_id": event.get_sender_id(),
             "sender_name": self._normalize_sender_name(
@@ -453,6 +524,16 @@ class FrontDesk:
                 else time.time()
             ),
         }
+        # 只保存上游显式引用的 ID；引用链/图片按需读取，避免重复下载和历史递归展开。
+        reply_targets = normalize_reply_targets(
+            [
+                getattr(component, "id", None)
+                for component in message_chain
+                if isinstance(component, Reply)
+            ]
+        )
+        if reply_targets:
+            new_message["reply_to_message_ids"] = reply_targets
         # 6. 将消息添加到 Ledger。上下文清理由压缩策略统一控制，不再因离场状态触发。
         self.context.conversation_ledger.add_message(chat_id, new_message)
 
@@ -486,6 +567,36 @@ class FrontDesk:
         except Exception as e:
             logger.debug(f"AngelHeart[{chat_id}]: 来源登记失败: {e}")
 
+    def _interrupt_running_agent(self, chat_id: str, event) -> int:
+        """打断该会话正在跑的 agent 执行。
+
+        闭嘴不能只终止入站事件：已经生成中的执行还会继续调工具、继续烧模型。
+        框架的 active_event_registry 给每个执行留了停止回调，这里按会话发起
+        停止请求，工具循环会在下一个检查点抛 _ToolExecutionInterrupted 退出。
+        当前事件本身排除在外，它由调用方自己 stop_event 收尾。
+        """
+        try:
+            from astrbot.core.utils.active_event_registry import active_event_registry
+        except ImportError:
+            logger.debug(
+                f"AngelHeart[{chat_id}]: 框架无 active_event_registry，跳过打断进行中的执行。"
+            )
+            return 0
+
+        try:
+            stopped = active_event_registry.request_agent_stop_all(
+                chat_id, exclude=event
+            )
+        except (AttributeError, TypeError) as e:
+            logger.warning(f"AngelHeart[{chat_id}]: 打断进行中的执行失败: {e}")
+            return 0
+
+        if stopped:
+            logger.info(
+                f"AngelHeart[{chat_id}]: 已请求打断 {stopped} 个进行中的 agent 执行。"
+            )
+        return stopped
+
     async def handle_event(self, event: AstrMessageEvent):
         """
         处理新消息事件 - 集成4状态机制重构版
@@ -507,14 +618,19 @@ class FrontDesk:
                 return
 
             # 2. 闭嘴状态检查
-            muted = chat_id in self.context.silenced_until and current_time < self.context.silenced_until[chat_id]
+            muted = (
+                chat_id in self.context.silenced_until
+                and current_time < self.context.silenced_until[chat_id]
+            )
             unmuted_now = False
             cm = self.config_manager.for_chat(chat_id)
             if muted:
                 speak_words_str = cm.speak_words
                 if speak_words_str:
                     speak_words = [
-                        word.strip() for word in speak_words_str.split("|") if word.strip()
+                        word.strip()
+                        for word in speak_words_str.split("|")
+                        if word.strip()
                     ]
                     for word in speak_words:
                         if word in message_content:
@@ -530,6 +646,7 @@ class FrontDesk:
                     logger.info(
                         f"AngelHeart[{chat_id}]: 处于闭嘴状态 (剩余 {remaining:.1f} 秒)，事件已终止。"
                     )
+                    self._interrupt_running_agent(chat_id, event)
                     await self.context.debounce_manager.clear_chat(
                         chat_id, reason="silenced"
                     )
@@ -541,7 +658,9 @@ class FrontDesk:
                 slap_words_str = cm.slap_words
                 if slap_words_str:
                     slap_words = [
-                        word.strip() for word in slap_words_str.split("|") if word.strip()
+                        word.strip()
+                        for word in slap_words_str.split("|")
+                        if word.strip()
                     ]
                     for word in slap_words:
                         if word in message_content:
@@ -552,6 +671,7 @@ class FrontDesk:
                             logger.info(
                                 f"AngelHeart[{chat_id}]: 检测到掌嘴词 '{word}'，启动闭嘴模式 {silence_duration} 秒，事件已终止。"
                             )
+                            self._interrupt_running_agent(chat_id, event)
                             await self.context.debounce_manager.clear_chat(
                                 chat_id, reason="slap_words"
                             )
@@ -610,22 +730,17 @@ class FrontDesk:
         can_enter = is_wake or not cm.enter_on_mention_only
         leave_reply_trigger = ""
         if not can_enter and not is_present:
-            leave_reply_trigger = self.status_checker.get_leave_reply_trigger(chat_id)
+            leave_reply_trigger = self.status_checker.get_leave_reply_trigger(
+                chat_id, message_id=message_id
+            )
 
         # 离场进场：先标记进场，再进入助理防抖
         if can_enter and not is_present:
-            # 入场整理：收口离场历史（规则整理，不主动 LLM 摘要）
-            # 与补种二选一：做过入场整理后，激活路径禁止再补种
+            # 入场整理：按上下文预算保留最近一段正文，工具链一律不进。
+            # 不传 keep_from_timestamp——传「最后一条的时间戳」等于只留当前这一条，
+            # 会把账本清空，后面的补种又因互斥标记跳过，结果永远是空账本。
             try:
-                keep_ts = None
-                all_msgs = self.context.conversation_ledger.get_all_messages(chat_id)
-                if all_msgs:
-                    keep_ts = all_msgs[-1].get("timestamp")
-                self.context.conversation_ledger.organize_on_group_enter(
-                    chat_id, keep_from_timestamp=keep_ts
-                )
-                if hasattr(event, "set_extra"):
-                    event.set_extra("angelheart_group_enter_organized", True)
+                self.context.conversation_ledger.organize_on_group_enter(chat_id)
             except Exception as e:
                 logger.warning(f"AngelHeart[{chat_id}]: 入场整理失败: {e}")
 
@@ -700,7 +815,9 @@ class FrontDesk:
             trigger_summary = ""
             try:
                 if hasattr(event, "get_extra"):
-                    trigger_message_id = self.context.debounce_manager.get_end_message_id(event)
+                    trigger_message_id = (
+                        self.context.debounce_manager.get_end_message_id(event)
+                    )
             except Exception:
                 trigger_message_id = ""
             if not trigger_message_id:
@@ -805,16 +922,12 @@ class FrontDesk:
                 self.context.status_transition_manager.get_status_start_time(chat_id)
             )
             if status_start_time == 0:
-                logger.warning(
-                    f"AngelHeart[{chat_id}]: 状态缺少开始时间，跳过超时检查"
-                )
+                logger.warning(f"AngelHeart[{chat_id}]: 状态缺少开始时间，跳过超时检查")
                 return
 
             timeout = self.config_manager.for_chat(chat_id).observation_timeout
             if current_time - status_start_time >= timeout:
-                logger.info(
-                    f"AngelHeart[{chat_id}]: 在场超时({timeout}秒)，转为离场"
-                )
+                logger.info(f"AngelHeart[{chat_id}]: 在场超时({timeout}秒)，转为离场")
                 await self.context.transition_to_status(
                     chat_id,
                     AngelHeartStatus.NOT_PRESENT,
@@ -865,7 +978,9 @@ class FrontDesk:
         - 不能把后到消息注入已运行子代理
         """
         try:
-            leave_reply_trigger = self.context.debounce_manager.get_leave_reply_trigger(event)
+            leave_reply_trigger = self.context.debounce_manager.get_leave_reply_trigger(
+                event
+            )
             if leave_reply_trigger:
                 decision = await self.fishing_reply.generate_reply_strategy(
                     chat_id, event, leave_reply_trigger
@@ -896,7 +1011,9 @@ class FrontDesk:
 
             if (
                 event.is_at_or_wake_command
-                and self.context.config_manager.for_chat(chat_id).block_unapproved_wake_non_command
+                and self.context.config_manager.for_chat(
+                    chat_id
+                ).block_unapproved_wake_non_command
             ):
                 logger.debug(
                     f"AngelHeart[{chat_id}]: 上游唤醒聊天事件未获批准，已停止后续主 LLM 处理。"
@@ -957,11 +1074,11 @@ class FrontDesk:
             # 秘书兜底：秘书链路异常时放行，让主脑无脑处理，而不是 stop 导致不回复。
             # 秘书是"拦"的角色；秘书死了，助理应该照常干活，不能陪葬。
             event.is_at_or_wake_command = True
-            logger.debug(
-                f"AngelHeart[{chat_id}]: 秘书异常，放行主脑无脑处理"
-            )
+            logger.debug(f"AngelHeart[{chat_id}]: 秘书异常，放行主脑无脑处理")
 
-    def _record_last_decision(self, chat_id: str, should_reply: bool, summary: str) -> None:
+    def _record_last_decision(
+        self, chat_id: str, should_reply: bool, summary: str
+    ) -> None:
         """记录该群最近一次秘书决策（供 WebUI 状态栏）；store 未注入或失败只 debug 不打断。"""
         if self.last_decisions is None:
             return
@@ -1111,27 +1228,26 @@ class FrontDesk:
         )
 
     async def _ensure_minimum_context(self, chat_id: str, event: AstrMessageEvent):
-        """
-        冷启动补种：连续块过短时从历史库补充。
+        """冷启动补种：连续块过短时从历史库补充。
 
-        与入场整理二选一：
-        - 已有 current_summary / 本事件做过入场整理 → 禁止补种（补种=整理的一种，互斥）
-        - 仅真空/冷启动场景才补种
+        调用时机：每次防抖到期激活事件、私聊重建上下文时都会进来，
+        **不是只在进程首次启动**。所以函数自己要判断这次需不需要补。
+
+        幂等：同一会话在本次进程生命周期内只补一次，靠 `_supplemented_chats`
+        标记。账本是内存态，重启即丢，标记跟着清空，正好对应
+        「重启失忆 → 重新补一次」，不需要额外失效逻辑。
+
+        注意账本永远非空：当前轮消息在 `cache_message` 阶段就已入账，走到这里
+        时至少有一条。所以判断条件是「当前块够不够厚」，不是「账本是否为空」。
+
+        与入场整理互斥：两者都在建立上下文，同一事件里只能走一条。
         """
+        # 已经补过就不再进判断，避免每次激活都重复评估
+        if chat_id in self._supplemented_chats:
+            return
         try:
             ledger = self.context.conversation_ledger
 
-            # 入场整理与补种互斥
-            try:
-                if hasattr(event, "get_extra") and event.get_extra(
-                    "angelheart_group_enter_organized", False
-                ):
-                    logger.debug(
-                        f"AngelHeart[{chat_id}]: 本事件已入场整理，跳过补种"
-                    )
-                    return
-            except Exception:
-                pass
             try:
                 if str(ledger.get_current_summary(chat_id) or "").strip():
                     logger.debug(
@@ -1144,6 +1260,9 @@ class FrontDesk:
             current_messages = ledger.get_all_messages(chat_id)
 
             # 统计总消息数（包括图片等无文本消息）
+            # 这里不会把历史条目算成「虚高的消息数」：上面已有 current_summary
+            # 就直接 return 了，而有历史条目必有 current_summary（同一次整理一起
+            # 写的），所以能走到这行时账本里没有任何历史条目。
             total_messages = len(current_messages)
             text_messages = [
                 msg for msg in current_messages if self._has_text_content(msg)
@@ -1161,21 +1280,36 @@ class FrontDesk:
                 f"AngelHeart[{chat_id}]: 当前有 {len(text_messages)} 条消息，开始获取历史消息"
             )
             supplement_messages = await self._fetch_database_history(chat_id, 19, event)
+            if supplement_messages is None:
+                # 拉取失败（网络/协议异常）：不打标记，下次激活还能重试。
+                # 只有「确实查过、结果为空」才算这个群没有可补的历史。
+                return
 
             if supplement_messages:
-                # 合并历史消息和当前内存消息；按时间戳去重，避免补历史时清空已有上下文。
+                # 按消息身份合并；无 ID 的重复发言按批内出现次数保留。
                 # is_processed 已退役：冷启动补种直接进入当前连续块。
-                messages_by_timestamp = {}
-                for msg in supplement_messages + current_messages:
-                    msg.pop("is_processed", None)
-                    messages_by_timestamp[msg.get("timestamp", 0)] = msg
+                messages_by_key = {}
+                for batch in (supplement_messages, current_messages):
+                    occurrences = Counter()
+                    for msg in batch:
+                        msg.pop("is_processed", None)
+                        key = message_dedup_key(msg)
+                        occurrences[key] += 1
+                        occurrence = (
+                            1 if msg.get("source_message_id") else occurrences[key]
+                        )
+                        messages_by_key[(key, occurrence)] = msg
 
                 all_messages = sorted(
-                    messages_by_timestamp.values(), key=lambda m: m.get("timestamp", 0)
+                    messages_by_key.values(), key=lambda m: m.get("timestamp", 0)
                 )
 
                 # 使用公共方法更新消息列表
                 ledger.set_messages(chat_id, all_messages)
+
+            # 走到这里说明本次评估过要不要补：拉到了就并进去了，没拉到也说明
+            # 这个群没有可补的历史。两种情况都标记，避免后续每次激活重复试。
+            self._supplemented_chats.add(chat_id)
 
         except Exception as e:
             logger.error(f"AngelHeart[{chat_id}]: 补充历史消息失败: {e}")
@@ -1195,18 +1329,24 @@ class FrontDesk:
 
     async def _fetch_database_history(
         self, chat_id: str, needed_count: int, event: AstrMessageEvent
-    ) -> List[Dict]:
-        """
-        优先从 QQ API 获取历史消息；若失败或为空，则回退到 AstrBot 官方会话历史。
+    ) -> List[Dict] | None:
+        """优先从 QQ API 获取历史消息；失败则回退到 AstrBot 官方会话历史。
+
+        返回 `None` 表示拉取过程出错（网络、协议、上游异常），调用方据此跳过
+        补种标记，下次激活还能重试；返回空列表表示确实查过、没有历史。
         """
         try:
             if not self._is_group_chat(chat_id):
                 logger.debug(
                     f"AngelHeart[{chat_id}]: 非群聊会话，直接从 AstrBot 官方会话历史补充"
                 )
-                return await self._fetch_astrbot_conversation_history(chat_id, needed_count)
+                return await self._fetch_astrbot_conversation_history(
+                    chat_id, needed_count
+                )
 
-            converted_messages = await self._fetch_qq_history(chat_id, needed_count, event)
+            converted_messages = await self._fetch_qq_history(
+                chat_id, needed_count, event
+            )
             if converted_messages:
                 return converted_messages
 
@@ -1219,7 +1359,7 @@ class FrontDesk:
             logger.error(
                 f"AngelHeart[{chat_id}]: 获取QQ API历史失败: {e}", exc_info=True
             )
-            return []
+            return None
 
     async def _fetch_qq_history(
         self, chat_id: str, needed_count: int, event: AstrMessageEvent
@@ -1250,7 +1390,9 @@ class FrontDesk:
         try:
             conv_mgr = getattr(self.astr_context, "conversation_manager", None)
             if not conv_mgr:
-                logger.warning(f"AngelHeart[{chat_id}]: AstrBot conversation_manager 不可用")
+                logger.warning(
+                    f"AngelHeart[{chat_id}]: AstrBot conversation_manager 不可用"
+                )
                 return []
 
             conversation_id = await conv_mgr.get_curr_conversation_id(chat_id)
@@ -1266,7 +1408,9 @@ class FrontDesk:
             try:
                 history_records = json.loads(conversation.history)
             except Exception as e:
-                logger.warning(f"AngelHeart[{chat_id}]: 解析官方 conversation history 失败: {e}")
+                logger.warning(
+                    f"AngelHeart[{chat_id}]: 解析官方 conversation history 失败: {e}"
+                )
                 return []
 
             if not isinstance(history_records, list) or not history_records:
@@ -1291,34 +1435,34 @@ class FrontDesk:
         self, history_records: List[Dict], needed_count: int
     ) -> List[Dict]:
         """将 AstrBot 官方 conversation history 转为 AngelHeart 内部消息格式。"""
+        normalized_records = []
+        for record in history_records:
+            if not isinstance(record, dict):
+                continue
+            normalized_record = self._convert_astrbot_history_record(record)
+            if normalized_record is not None:
+                normalized_records.append(normalized_record)
+
         selected_records = []
         used_tokens = 0
         message_limit = min(needed_count, self.ASTRBOT_HISTORY_MESSAGE_LIMIT)
 
-        for record in reversed(history_records):
-            if not isinstance(record, dict):
-                continue
-
-            role = record.get("role")
-            if role not in ("user", "assistant", "tool"):
-                continue
-
+        for record in reversed(normalized_records):
             content = self._extract_text_from_astrbot_history_record(record)
             content_tokens = self._estimate_text_tokens(content)
             if used_tokens + content_tokens > self.ASTRBOT_HISTORY_TEXT_TOKEN_LIMIT:
                 break
 
-            normalized_record = self._convert_astrbot_history_record(record)
-            if normalized_record is None:
-                continue
-
-            selected_records.append(normalized_record)
+            selected_records.append(record)
             used_tokens += content_tokens
 
             if len(selected_records) >= message_limit:
                 break
 
         selected_records.reverse()
+        selected_records = retain_complete_history_blocks(
+            normalized_records, selected_records
+        )
 
         base_timestamp = time.time() - max(len(selected_records), 1)
         for index, message in enumerate(selected_records):
@@ -1494,7 +1638,9 @@ class FrontDesk:
                     f"(platform_name={platform_name!r})，但事件类型为真 aiocqhttp，放行。"
                 )
             try:
-                group_id = str(event.get_group_id() or "") or self._extract_group_id(chat_id)
+                group_id = str(event.get_group_id() or "") or self._extract_group_id(
+                    chat_id
+                )
             except Exception:
                 group_id = self._extract_group_id(chat_id)
             try:
@@ -1503,7 +1649,9 @@ class FrontDesk:
                 sender_id = ""
             if not sender_id:
                 try:
-                    raw_sender = getattr(getattr(event, "message_obj", None), "sender", None)
+                    raw_sender = getattr(
+                        getattr(event, "message_obj", None), "sender", None
+                    )
                     sender_id = str(getattr(raw_sender, "user_id", "") or "")
                 except Exception:
                     sender_id = ""
@@ -1513,7 +1661,10 @@ class FrontDesk:
                 self_id = ""
             if not self_id:
                 try:
-                    self_id = str(getattr(getattr(event, "message_obj", None), "self_id", "") or "")
+                    self_id = str(
+                        getattr(getattr(event, "message_obj", None), "self_id", "")
+                        or ""
+                    )
                 except Exception:
                     self_id = ""
             if not group_id.isdigit() or not sender_id.isdigit():
@@ -1528,9 +1679,7 @@ class FrontDesk:
             if cooldown > 0:
                 last = self._last_poke_time.get(chat_id, 0.0)
                 if now - last < cooldown:
-                    logger.debug(
-                        f"AngelHeart[{chat_id}]: 戳触发者冷却中，跳过。"
-                    )
+                    logger.debug(f"AngelHeart[{chat_id}]: 戳触发者冷却中，跳过。")
                     return
             bot = self._get_bot_instance(event)
             if bot is None or not hasattr(bot, "group_poke"):
@@ -1538,9 +1687,7 @@ class FrontDesk:
                 return
             await bot.group_poke(group_id=int(group_id), user_id=int(sender_id))
             self._last_poke_time[chat_id] = now
-            logger.debug(
-                f"AngelHeart[{chat_id}]: 已戳触发者 user_id={sender_id}。"
-            )
+            logger.debug(f"AngelHeart[{chat_id}]: 已戳触发者 user_id={sender_id}。")
         except Exception as e:
             logger.debug(f"AngelHeart[{chat_id}]: 戳触发者失败（不影响回复）: {e}")
 
@@ -1576,7 +1723,7 @@ class FrontDesk:
             # 4. 获取时间戳
             timestamp = raw_msg.get("time", time.time())
 
-            return {
+            converted = {
                 "role": role,
                 "content": content,
                 "sender_id": sender_id,
@@ -1586,6 +1733,20 @@ class FrontDesk:
                 "timestamp": timestamp,
                 "source": "qq_api",
             }
+            chain = raw_msg.get("message")
+            if isinstance(chain, list):
+                targets = normalize_reply_targets(
+                    [
+                        part["data"].get("id")
+                        for part in chain
+                        if isinstance(part, dict)
+                        and part.get("type") == "reply"
+                        and isinstance(part.get("data"), dict)
+                    ]
+                )
+                if targets:
+                    converted["reply_to_message_ids"] = targets
+            return converted
 
         except Exception as e:
             logger.warning(f"转换QQ消息格式失败: {e}")
@@ -1703,7 +1864,10 @@ class FrontDesk:
                     if isinstance(content, list):
                         filtered_content = []
                         for item in content:
-                            if isinstance(item, dict) and item.get("type") == "image_url":
+                            if (
+                                isinstance(item, dict)
+                                and item.get("type") == "image_url"
+                            ):
                                 images_filtered_count += 1
                                 continue
                             filtered_content.append(item)
@@ -1828,6 +1992,22 @@ class FrontDesk:
         parts = chat_id.split(":")
         return len(parts) >= 3 and parts[1] == "FriendMessage"
 
+    def _collect_media(self, chat_id: str) -> bool:
+        """该会话是否下载并缓存图片、文件。
+
+        只有接管上下文的会话才需要媒体原件：未接管时这些缓存没有消费方，
+        下载与转述纯属开销，缓存还会在 URL 过期后变成喂给模型的失效内容。
+        白名单同样算「没接管」——@ 唤醒的消息会绕过入口白名单检查直接进缓存，
+        这里必须再挡一次。
+        """
+        if self.config_manager.whitelist_enabled:
+            plain_id = chat_id.split(":")[-1]
+            if plain_id not in {str(cid) for cid in self.config_manager.chat_ids}:
+                return False
+        if self._is_private_chat(chat_id):
+            return bool(self.config_manager.takeover_private_chat_context)
+        return bool(self.config_manager.group_chat_enhancement)
+
     def _get_conversation_data_from_ledger(
         self, chat_id: str, boundary_message_id: str = ""
     ):
@@ -1837,9 +2017,7 @@ class FrontDesk:
         )
         return recent_dialogue, historical_context, boundary_ts
 
-    def _get_decision_context_for_rewrite(
-        self, chat_id: str, event: AstrMessageEvent
-    ):
+    def _get_decision_context_for_rewrite(self, chat_id: str, event: AstrMessageEvent):
         """
         主脑重写用的上下文：群聊必须等于秘书判断点，不得二次全量扩窗。
         秘书只看文字（压缩版），助理看完整（raw），同边界不扩窗。
@@ -1891,9 +2069,7 @@ class FrontDesk:
                     f"ledger empty or boundary missing ({boundary_message_id})"
                 )
             except Exception as e:
-                logger.debug(
-                    f"AngelHeart[{chat_id}]: 重算完整上下文回退秘书切片: {e}"
-                )
+                logger.debug(f"AngelHeart[{chat_id}]: 重算完整上下文回退秘书切片: {e}")
                 recent = frozen.get("recent_dialogue") or []
                 historical = frozen.get("historical_context") or []
                 boundary_ts = frozen.get("boundary_ts", 0.0)
@@ -1924,14 +2100,67 @@ class FrontDesk:
         return context_messages, current_messages
 
     def _generate_final_prompt(
-        self, recent_dialogue: List[Dict], decision: Any, alias: str
+        self,
+        recent_dialogue: List[Dict],
+        decision: Any,
+        alias: str,
     ) -> str:
         """生成聚焦指令"""
-        return format_final_prompt(recent_dialogue, decision, alias, use_absolute_time=True)
+        return format_final_prompt(
+            recent_dialogue,
+            decision,
+            alias,
+            use_absolute_time=True,
+        )
 
     def _is_valid_final_prompt(self, prompt: str) -> bool:
         """检查重建后的当前提示词是否有有效内容。"""
         return isinstance(prompt, str) and bool(prompt.strip())
+
+    # ========== 引用目标接管 ==========
+
+    def _host_settings(self, chat_id: str, group: str) -> Dict[str, Any]:
+        """读取宿主会话级配置分组；不可用时返回空字典。
+
+        宿主配置按会话档案生效，不能只检查默认配置。
+        """
+        try:
+            host_config = self.astr_context.get_config(chat_id)
+        except Exception:
+            return {}
+        try:
+            value = host_config.get(group, {}) if host_config is not None else {}
+        except Exception:
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    def _quote_target_platform_supported(self, event: Any) -> bool:
+        """首版只接管 aiocqhttp；读取失败视为不支持。"""
+        try:
+            platform_name = event.get_platform_name()
+        except Exception:
+            return False
+        return str(platform_name or "") == self.QUOTE_SUPPORTED_PLATFORM
+
+    def _should_manage_quote_target(self, chat_id: str, event: Any) -> bool:
+        """判断本轮是否由插件接管引用目标。
+
+        条件：群聊、已启用群聊上下文重写、平台为 aiocqhttp、宿主会话流式
+        输出关闭。不满足时不注入编号或指令。
+
+        编号是上下文的一部分（和发送者 ID 一样），不设开关。
+        """
+        if not self._is_group_chat(chat_id):
+            return False
+        chat_config = self.config_manager.for_chat(chat_id)
+        if not chat_config.group_chat_enhancement:
+            return False
+        if not self._quote_target_platform_supported(event):
+            return False
+        provider_settings = self._host_settings(chat_id, "provider_settings")
+        if provider_settings.get("streaming_response", False) is True:
+            return False
+        return True
 
     def _parse_space_separated_phrases(self, raw: Any) -> List[str]:
         """解析空格分隔短语，去掉空项并去重保序。"""
@@ -1948,7 +2177,9 @@ class FrontDesk:
                 return body_text
         return convert_content_to_string(message.get("content", ""))
 
-    def _message_has_focus_hit(self, message: Dict[str, Any] | None, chat_id: str = "") -> bool:
+    def _message_has_focus_hit(
+        self, message: Dict[str, Any] | None, chat_id: str = ""
+    ) -> bool:
         """读取入库时写好的焦点命中。"""
         if not isinstance(message, dict):
             return False
@@ -2039,7 +2270,9 @@ class FrontDesk:
         if not self._is_group_chat(chat_id):
             return None
 
-        candidate_messages = list(recent_dialogue or []) + list(prompt_recent_dialogue or [])
+        candidate_messages = list(recent_dialogue or []) + list(
+            prompt_recent_dialogue or []
+        )
         focus = False
         for message in candidate_messages:
             if not isinstance(message, dict):
@@ -2078,7 +2311,9 @@ class FrontDesk:
                 work_id = str(event.get_extra("angelheart_work_id", "") or "")
             if not work_id and event is not None:
                 work_id = self._get_event_message_id(event)
-            text = self.context.work_ledger.format_for_assistant(chat_id, current_work_id=work_id)
+            text = self.context.work_ledger.format_for_assistant(
+                chat_id, current_work_id=work_id
+            )
         except Exception as e:
             logger.warning(f"AngelHeart[{chat_id}]: 构建工作账本提醒失败: {e}")
             return None
@@ -2132,37 +2367,88 @@ class FrontDesk:
 
     def _build_contexts_with_processor(
         self,
-        processor: 'MessageProcessor',
+        processor: "MessageProcessor",
         historical_context: List[Dict],
         recent_dialogue: List[Dict],
         chat_id: str,
         current_message_id: str,
         scene_hint: str | None = None,
     ) -> List[Dict]:
-        """使用 MessageProcessor 构建上下文列表"""
+        """使用 MessageProcessor 构建上下文列表
+
+        编号写在消息本身（quote_no），渲染抬头时自然带上，不需要额外映射。
+        """
         new_contexts = []
         if scene_hint:
             # 在最顶部添加场景说明消息，避免某些模型不允许第一条消息是助理
             new_contexts.append(
-                {
-                    "role": "user",
-                    "content": [{"type": "text", "text": scene_hint}]
-                }
+                {"role": "user", "content": [{"type": "text", "text": scene_hint}]}
             )
 
-        # 1) 历史消息
+        # 1) 历史消息（不编号）
         for msg in historical_context:
             processed_msg = processor.process_message(msg)
             new_contexts.append(processed_msg)
 
         # 2) 最新消息（按当前消息 ID 过滤，避免与 req.prompt 对应的新消息重复）
         for msg in recent_dialogue:
-            if current_message_id and str(msg.get("source_message_id", "") or "") == current_message_id:
+            if (
+                current_message_id
+                and str(msg.get("source_message_id", "") or "") == current_message_id
+            ):
                 continue
             processed_msg = processor.process_message(msg)
             new_contexts.append(processed_msg)
 
         return new_contexts
+
+    def _ensure_tool_call_pairing(
+        self, chat_id: str, contexts: List[Dict]
+    ) -> List[Dict]:
+        """工具链收口，出请求前保证调用与回执一一配对。"""
+        try:
+            normalized = ensure_tool_call_pairing(
+                normalize_history_tool_pairs(contexts)
+            )
+        except Exception as e:
+            logger.error(
+                f"AngelHeart[{chat_id}]: 工具链收口失败，按原样下发: {e}", exc_info=True
+            )
+            return contexts
+        if len(normalized) != len(contexts):
+            logger.warning(
+                f"AngelHeart[{chat_id}]: 工具链收口调整上下文条数 {len(contexts)} -> {len(normalized)}"
+            )
+        return normalized
+
+    def _record_request_snapshot(self, chat_id: str, req: Any) -> None:
+        """记录本次主模型请求体的摘要快照，失败不影响主流程。
+
+        记的是插件重建之后的请求体：system + contexts + 当前提示词。
+        框架之后还会做压缩、图片预处理与二次请求，那些拿不到。
+        """
+        ring = getattr(self.context, "request_ring", None)
+        if ring is None:
+            return
+        try:
+            messages: List[Dict] = []
+            system_prompt = getattr(req, "system_prompt", "") or ""
+            if system_prompt:
+                messages.append({"role": "system", "content": system_prompt})
+            for item in getattr(req, "contexts", None) or []:
+                if isinstance(item, dict):
+                    messages.append(item)
+            prompt = getattr(req, "prompt", "") or ""
+            if prompt:
+                messages.append({"role": "user", "content": prompt})
+            ring.record(
+                chat_id,
+                source="assistant",
+                messages=messages,
+                model=getattr(req, "model", "") or "",
+            )
+        except Exception as e:
+            logger.debug(f"AngelHeart[{chat_id}]: 请求快照记录失败: {e}")
 
     def _collect_non_current_image_urls(
         self, recent_dialogue: List[Dict], current_message_id: str
@@ -2185,9 +2471,7 @@ class FrontDesk:
             start_id = str(
                 self.context.debounce_manager.get_start_message_id(event) or ""
             )
-            end_id = str(
-                self.context.debounce_manager.get_end_message_id(event) or ""
-            )
+            end_id = str(self.context.debounce_manager.get_end_message_id(event) or "")
         except Exception:
             return []
 
@@ -2220,7 +2504,12 @@ class FrontDesk:
         )
 
     def _image_item_request_url(self, item: Dict) -> str:
-        for key in ("cache_path", "local_file_path", "original_file_url", "original_url"):
+        for key in (
+            "cache_path",
+            "local_file_path",
+            "original_file_url",
+            "original_url",
+        ):
             url = item.get(key)
             if isinstance(url, str) and url:
                 return url
@@ -2244,7 +2533,9 @@ class FrontDesk:
         image_urls = []
         seen = set()
         for msg in recent_dialogue:
-            is_current = str(msg.get("source_message_id", "") or "") == current_message_id
+            is_current = (
+                str(msg.get("source_message_id", "") or "") == current_message_id
+            )
             if include_current != is_current:
                 continue
             content = msg.get("content")
@@ -2271,7 +2562,10 @@ class FrontDesk:
             logger.warning(f"AngelHeart: 无法导入 ImageURLPart，跳过聚合图片追加: {e}")
             return
 
-        if not hasattr(req, "extra_user_content_parts") or req.extra_user_content_parts is None:
+        if (
+            not hasattr(req, "extra_user_content_parts")
+            or req.extra_user_content_parts is None
+        ):
             req.extra_user_content_parts = []
 
         for url in image_urls:
@@ -2318,6 +2612,65 @@ class FrontDesk:
                     continue
             ref_index += 1
 
+    async def _persona_begin_dialogs_for_request(
+        self, chat_id: str, event: AstrMessageEvent, req: Any
+    ) -> List[Dict]:
+        """Keep the selected persona's examples when replacing conversation history.
+
+        Resolve through AstrBot rather than copying the old request prefix: it can
+        contain examples from an earlier persona or persisted conversation turns.
+        """
+        conversation = getattr(req, "conversation", None)
+        manager = getattr(self.astr_context, "persona_manager", None)
+        resolver = getattr(manager, "resolve_selected_persona", None)
+        if conversation is None or not callable(resolver):
+            return []
+        try:
+            get_platform_name = getattr(event, "get_platform_name", None)
+            platform_name = (
+                get_platform_name()
+                if callable(get_platform_name)
+                else chat_id.split(":", 1)[0]
+            )
+            # Older AstrBot resolvers use these settings for the default persona.
+            # Read the event's effective config rather than the global default.
+            get_config = getattr(self.astr_context, "get_config", None)
+            settings = {}
+            if callable(get_config):
+                config = get_config(chat_id)
+                candidate = config.get("provider_settings", {})
+                if isinstance(candidate, dict):
+                    settings["provider_settings"] = candidate
+            if "conversation_persona_id" in inspect.signature(resolver).parameters:
+                _, persona, _, _ = await resolver(
+                    umo=chat_id,
+                    conversation_persona_id=getattr(conversation, "persona_id", None),
+                    platform_name=platform_name,
+                    **settings,
+                )
+            else:
+                # AstrBot 4.30+ 收窄了签名：只接受 umo / platform_name，返回三元组。
+                # 会话已由 umo 决定，conversation_persona_id 与 provider_settings 不再需要。
+                _, persona, _ = await resolver(
+                    umo=chat_id,
+                    platform_name=platform_name,
+                )
+            if not isinstance(persona, dict):
+                return []
+            dialogs = persona.get("_begin_dialogs_processed")
+            if not isinstance(dialogs, list):
+                return []
+            examples = copy.deepcopy(dialogs)
+            for message in examples:
+                message["_no_save"] = True
+            return examples
+        except Exception as exc:
+            logger.warning(
+                "AngelHeart: 读取当前人格预设对话失败，继续使用会话账本 (%s)",
+                type(exc).__name__,
+            )
+            return []
+
     def _update_request(
         self,
         req: Any,
@@ -2331,7 +2684,7 @@ class FrontDesk:
     ):
         """更新请求对象"""
         # 完全覆盖原有的 contexts
-        req.contexts = contexts
+        req.contexts = normalize_history_tool_pairs(contexts)
 
         # 只在当前提示词有效时覆盖 req.prompt；否则保留原始当前轮输入。
         if self._is_valid_final_prompt(final_prompt):
@@ -2353,7 +2706,13 @@ class FrontDesk:
         else:
             req.system_prompt = original_system_prompt
 
-    async def rewrite_prompt_for_llm(self, chat_id: str, event: AstrMessageEvent, req: Any):
+    async def rewrite_prompt_for_llm(
+        self,
+        chat_id: str,
+        event: AstrMessageEvent,
+        req: Any,
+        allow_quote_target: bool = True,
+    ):
         """
         重构请求体，实现完整的对话历史格式化和指令注入。
         使用辅助方法和 MessageProcessor 类使逻辑更清晰。
@@ -2369,6 +2728,7 @@ class FrontDesk:
            保证助理上线就有完整上下文。
         缓存影响：历史前缀由账本稳定重排保持一致，临时提醒走 _no_save 尾部注入，
         前缀缓存命中不受全量重建影响。
+        allow_quote_target=False 时（如上游指令事件）不建立引用目标状态。
         """
         logger.debug(f"AngelHeart[{chat_id}]: 开始重构LLM请求体...")
 
@@ -2378,6 +2738,9 @@ class FrontDesk:
         scene_hint = None
         scene_prompt = None
         preserve_current_image_urls = self._should_preserve_current_image_urls(chat_id)
+        manage_quote_target = bool(
+            allow_quote_target
+        ) and self._should_manage_quote_target(chat_id, event)
 
         # 历史重写：
         # - 群聊：必须用秘书判断点固化的切片（秘书点=主脑点）
@@ -2395,10 +2758,11 @@ class FrontDesk:
             logger.debug(f"AngelHeart[{chat_id}]: 暂无可用上下文，跳过重构。")
             return
 
-        context_recent_dialogue, prompt_recent_dialogue = self._split_recent_dialogue_at_current_message(
-            recent_dialogue, current_message_id
+        context_recent_dialogue, prompt_recent_dialogue = (
+            self._split_recent_dialogue_at_current_message(
+                recent_dialogue, current_message_id
+            )
         )
-        final_prompt_str = self._generate_final_prompt(prompt_recent_dialogue, None, alias)
         should_mark_processed = True
         if self._is_group_chat(chat_id):
             scene_hint = "这是一个群聊场景。"
@@ -2408,7 +2772,7 @@ class FrontDesk:
         # 2. 标记已处理消息（如果需要）
         self._mark_processed_if_needed(chat_id, recent_dialogue, should_mark_processed)
 
-        # 3. 使用 MessageProcessor 构建上下文
+        # 3. 使用 MessageProcessor 构建上下文（编号写在消息上，渲染时自动带上）
         processor = MessageProcessor(alias)
         new_contexts = self._build_contexts_with_processor(
             processor,
@@ -2418,6 +2782,19 @@ class FrontDesk:
             current_message_id,
             scene_hint,
         )
+
+        # 3.1 渲染当前 prompt
+        final_prompt_str = self._generate_final_prompt(
+            prompt_recent_dialogue, None, alias
+        )
+        if manage_quote_target and self._is_valid_final_prompt(final_prompt_str):
+            final_prompt_str = f"{final_prompt_str}\n\n{self.QUOTE_INSTRUCTION}"
+
+        # 人格预设对话必须放在账本历史之前；重建过 contexts 时也要补上
+        persona_examples = await self._persona_begin_dialogs_for_request(
+            chat_id, event, req
+        )
+        new_contexts[:0] = persona_examples
         extra_image_urls = (
             self._collect_debounce_window_extra_image_urls(
                 recent_dialogue, event, current_message_id
@@ -2450,6 +2827,9 @@ class FrontDesk:
         # 5.1 剔除本地文件已失效的图片块，避免本地路径透传给只认 base64/http 的上游
         new_contexts = self._strip_invalid_context_images(chat_id, new_contexts)
 
+        # 5.2 工具链收口：每个 function_call 必须恰好一条 function_call_output
+        new_contexts = self._ensure_tool_call_pairing(chat_id, new_contexts)
+
         # 6. 更新请求对象
         self._update_request(
             req,
@@ -2461,6 +2841,9 @@ class FrontDesk:
             current_image_urls=current_image_urls,
             extra_image_urls=extra_image_urls,
         )
+
+        # 6.1 记录本次请求摘要（只进内存环形队列，供 WebUI 排查请求体问题）
+        self._record_request_snapshot(chat_id, req)
 
         if not self._is_valid_final_prompt(final_prompt_str):
             logger.warning(

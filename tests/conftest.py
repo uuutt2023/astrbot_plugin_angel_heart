@@ -44,6 +44,31 @@ astrbot_core_star_filter_command_module = types.ModuleType("astrbot.core.star.fi
 astrbot_core_star_filter_command_group_module = types.ModuleType(
     "astrbot.core.star.filter.command_group"
 )
+astrbot_core_utils_module = types.ModuleType("astrbot.core.utils")
+astrbot_core_utils_active_event_registry_module = types.ModuleType(
+    "astrbot.core.utils.active_event_registry"
+)
+
+
+class ActiveEventRegistry:
+    """框架的活跃事件注册表桩：记录按会话发起的停止请求。"""
+
+    def __init__(self):
+        self.stop_requests = []
+
+    def request_agent_stop_all(self, umo, exclude=None):
+        self.stop_requests.append((umo, exclude))
+        return 0
+
+    def stop_all(self, umo, exclude=None):
+        self.stop_requests.append((umo, exclude))
+        return 0
+
+
+active_event_registry = ActiveEventRegistry()
+astrbot_core_utils_active_event_registry_module.active_event_registry = (
+    active_event_registry
+)
 
 
 class AstrMessageEvent:
@@ -74,7 +99,10 @@ class AtAll:
 
 
 class Reply:
-    pass
+    """带 id 属性，支持 Reply() 与 Reply(id=...) 两种构造。"""
+
+    def __init__(self, id=""):
+        self.id = id
 
 
 class Poke:
@@ -82,7 +110,14 @@ class Poke:
 
 
 class Image:
-    pass
+    """文件来源图片，提供与真实框架同名的 fromFileSystem 构造。"""
+
+    def __init__(self, path=""):
+        self.path = path
+
+    @classmethod
+    def fromFileSystem(cls, path):
+        return cls(path)
 
 
 class File:
@@ -156,6 +191,7 @@ class _Filter:
     )
     event_message_type = staticmethod(_noop_decorator)
     on_llm_request = staticmethod(_noop_decorator)
+    on_using_llm_tool = staticmethod(_noop_decorator)
     on_decorating_result = staticmethod(_noop_decorator)
     after_message_sent = staticmethod(_noop_decorator)
 
@@ -215,6 +251,8 @@ for _module in (
     astrbot_core_star_filter_module,
     astrbot_core_star_filter_command_module,
     astrbot_core_star_filter_command_group_module,
+    astrbot_core_utils_module,
+    astrbot_core_utils_active_event_registry_module,
 ):
     sys.modules.setdefault(_module.__name__, _module)
 

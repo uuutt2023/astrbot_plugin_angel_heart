@@ -71,12 +71,10 @@ class Secretary:
         self.context = context
         self.angel_context = angel_context
         # -- 核心组件 --
-        # 初始化 LLMAnalyzer
-        analyzer_model_name = self.config_manager.analyzer_model
-        # 传递 context 对象，让 LLMAnalyzer 在需要时动态获取 provider
-        self.llm_analyzer = LLMAnalyzer(
-            analyzer_model_name, context, self.config_manager
-        )
+        # 初始化 LLMAnalyzer：模型名由配置管理器统一提供，不在此处抄写
+        self.llm_analyzer = LLMAnalyzer(context, self.config_manager)
+        # 秘书请求也记入同一条请求摘要队列，靠 source 与助理区分
+        self.llm_analyzer.request_ring = getattr(angel_context, "request_ring", None)
         # Jev 决策器：仅在决策方式为 jev / hybrid 时真正发起请求
         self.jev_decider = JevDecider()
 
@@ -136,15 +134,21 @@ class Secretary:
         except Exception as e:
             logger.warning(f"AngelHeart[{chat_id}]: 固化决策上下文失败: {e}")
 
+        # 点名/唤醒在防抖放行时已把 must_reply 置为 True：这一轮必须回复，
+        # 秘书分析无权改变门闩结果，不必再请求一次分析模型。
+        if must_reply:
+            logger.debug(
+                f"AngelHeart[{chat_id}]: must_reply 已定，跳过秘书分析。"
+            )
+            return SecretaryDecision(
+                should_reply=True,
+                reply_strategy="必须回应",
+                topic="未知",
+            )
+
         decision = await self.perform_analysis(
             recent_dialogue, historical_context, chat_id, event=event
         )
-
-        # 点名巡检 / 助理防抖放行后必须回复；是否有理由不再影响门闩结果。
-        if must_reply:
-            decision.should_reply = True
-            if not decision.reply_strategy or decision.reply_strategy == "继续观察":
-                decision.reply_strategy = "必须回应"
 
         return decision
 

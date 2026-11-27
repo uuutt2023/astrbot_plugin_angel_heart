@@ -20,6 +20,17 @@ except ImportError:  # 兼容旧版 AstrBot（无 astrbot.api.web）
     HAS_WEB_API = False
 
 
+async def _get_upload(field: str = "file"):
+    """从 multipart 请求取上传文件；旧版 AstrBot 无此能力，返回 None。"""
+    if not HAS_WEB_API:
+        return None
+    try:
+        files = await request.files()
+    except Exception:
+        return None
+    return files.get(field)
+
+
 def _ok(data: Any = None, message: str = "") -> Any:
     if HAS_WEB_API:
         return json_response({"status": "ok", "message": message, "data": data})
@@ -47,6 +58,22 @@ async def _get_json() -> Dict:
     return data if isinstance(data, dict) else {}
 
 
+def _get_query(name: str, default: str = "") -> str:
+    """读取查询参数，兼容新版 astrbot.api.web 与 quart 两种形态。
+
+    新版 request 暴露的是 ``query``（PluginMultiDict），没有 quart 的 ``args``；
+    这里必须分开取，否则 AttributeError 会被吞成「参数不存在」。
+    """
+    try:
+        source = request.query if HAS_WEB_API else request.args
+        value = source.get(name)
+    except Exception:
+        return default
+    if value is None:
+        return default
+    return str(value)
+
+
 class ProfileAPI:
     """模板 CRUD 与群聊绑定 API。"""
 
@@ -59,6 +86,7 @@ class ProfileAPI:
         status_transition_manager=None,
         debounce_manager=None,
         last_decisions=None,
+        request_ring=None,
     ):
         self.profile_store = profile_store
         self.config_manager = config_manager
@@ -67,6 +95,7 @@ class ProfileAPI:
         self.status_transition_manager = status_transition_manager
         self.debounce_manager = debounce_manager
         self.last_decisions = last_decisions
+        self.request_snapshots = request_ring
 
     # ---------- 模板 ----------
 
@@ -312,6 +341,149 @@ class ProfileAPI:
             )
         return _ok(items)
 
+    # ---------- 请求摘要快照 ----------
+
+    async def request_ring(self):
+        """最近若干次请求的快照。
+
+        全局只留最近 10 次，秘书与助理共用一条队列，靠 source 区分。
+        可传 chat_id 只看该会话，limit 限制返回条数（默认全部）。
+        """
+        ring = self.request_snapshots
+        if ring is None:
+            return _ok({"available": False, "chats": [], "items": []})
+
+        chat_id = (_get_query("chat_id") or "").strip()
+        raw_limit = (_get_query("limit") or "").strip()
+        try:
+            limit = int(raw_limit) if raw_limit else 0
+        except ValueError:
+            limit = 0
+
+        try:
+            items = ring.recent(chat_id or None, limit or None)
+            chats = ring.chats()
+        except Exception as e:
+            return _err(f"读取请求快照失败: {e}")
+        return _ok({"available": True, "chats": chats, "chat_id": chat_id, "items": items})
+
+    # ---------- 账本消息（只读） ----------
+
+    # 单条内容上限：超长消息截断后标注原长，避免一次把整段长文塞给前端
+    LEDGER_CONTENT_LIMIT = 4000
+
+    def _ledger_message_view(self, message: Dict) -> Dict:
+        """把账本里的一条消息压成前端要的形状。
+
+        只读投影：不改原消息，也不触发任何写入。
+        """
+        ledger = self.conversation_ledger
+        text = ""
+        try:
+            text = ledger._extract_message_text(message)
+        except Exception:
+            text = str(message.get("content") or "")
+
+        original_length = len(text)
+        if original_length > self.LEDGER_CONTENT_LIMIT:
+            text = text[: self.LEDGER_CONTENT_LIMIT] + (
+                f"…（已截断，原长 {original_length} 字符）"
+            )
+
+        try:
+            is_tool = bool(ledger._is_tool_message(message))
+        except Exception:
+            is_tool = message.get("role") == "tool"
+
+        role = str(message.get("role") or "")
+        sender_id = str(message.get("sender_id") or "")
+        sender_name = str(message.get("sender_name") or "")
+
+        # 账本里自己发的消息是 assistant；sender_id 兜底（缺 self_id 时写入 "assistant"）
+        is_self = role == "assistant" or sender_id == "assistant"
+
+        quote_no = message.get("quote_no")
+        try:
+            quote_no = int(quote_no) if quote_no is not None else None
+        except (TypeError, ValueError):
+            quote_no = None
+
+        # 工具调用：OpenAI 形状是 {"id", "type", "function": {"name", "arguments"}}，
+        # 这里拍平成前端直接能用的三字段
+        tool_calls = []
+        for call in message.get("tool_calls") or []:
+            if not isinstance(call, dict):
+                continue
+            fn = call.get("function") or {}
+            tool_calls.append(
+                {
+                    "id": str(call.get("id") or ""),
+                    "name": str(fn.get("name") or call.get("name") or ""),
+                    "arguments": str(fn.get("arguments") or ""),
+                }
+            )
+
+        return {
+            "role": role,
+            "sender_id": sender_id,
+            "sender_name": sender_name,
+            "timestamp": message.get("timestamp"),
+            "content": text,
+            "image_caption": str(message.get("image_caption") or ""),
+            "kind": message.get("kind"),
+            "quote_no": quote_no,
+            "is_tool": is_tool,
+            "is_self": is_self,
+            "source_message_id": str(message.get("source_message_id") or ""),
+            "tool_calls": tool_calls,
+            "tool_call_id": str(message.get("tool_call_id") or ""),
+        }
+
+    async def ledger_messages(self):
+        """某会话的账本消息，按时间正序，一次返回全部。
+
+        只读：不改账本读写语义，只调 get_all_messages / get_current_summary。
+        """
+        chat_id = (_get_query("chat_id") or "").strip()
+        if not chat_id:
+            return _err("缺少 chat_id 参数")
+        if self.conversation_ledger is None:
+            return _err("账本不可用")
+
+        try:
+            known = set(self.conversation_ledger.get_all_chat_ids())
+        except Exception as e:
+            return _err(f"读取账本会话列表失败: {e}")
+
+        # 账本是内存态，重启就空；来源登记过的会话仍在联系人监控里，
+        # 但账本里可能一条消息都没有。这种情况返回空结果，不是错误。
+        if chat_id not in known:
+            return _ok(
+                {
+                    "chat_id": chat_id,
+                    "total": 0,
+                    "summary": "",
+                    "messages": [],
+                }
+            )
+
+        try:
+            all_messages = self.conversation_ledger.get_all_messages(chat_id)
+            summary = self.conversation_ledger.get_current_summary(chat_id)
+        except Exception as e:
+            return _err(f"读取账本失败: {e}")
+
+        messages = [self._ledger_message_view(item) for item in all_messages]
+
+        return _ok(
+            {
+                "chat_id": chat_id,
+                "total": len(messages),
+                "summary": summary,
+                "messages": messages,
+            }
+        )
+
 
 def register_all_routes(
     context,
@@ -325,6 +497,7 @@ def register_all_routes(
     config=None,
     plugin=None,
     prompt_settings=None,
+    request_ring=None,
 ) -> None:
     """注册全部 WebUI API 路由。"""
     api = ProfileAPI(
@@ -335,6 +508,7 @@ def register_all_routes(
         status_transition_manager,
         debounce_manager,
         last_decisions,
+        request_ring,
     )
 
     routes = [
@@ -347,7 +521,55 @@ def register_all_routes(
         ("/astrbot_plugin_angel_heart/chats", api.list_chats, ["GET"], "已知群聊列表"),
         ("/astrbot_plugin_angel_heart/chat_sources", api.list_chat_sources, ["GET"], "来源登记列表"),
         ("/astrbot_plugin_angel_heart/chat_status", api.chat_status, ["GET"], "群聊状态仪表盘"),
+        (
+            "/astrbot_plugin_angel_heart/request_ring",
+            api.request_ring,
+            ["GET"],
+            "最近 10 次请求的快照（全局，只存内存）",
+        ),
+        (
+            "/astrbot_plugin_angel_heart/ledger/messages",
+            api.ledger_messages,
+            ["GET"],
+            "某会话的账本消息（只读，按时间正序，服务端切页）",
+        ),
     ]
+
+    font_api = FontAPI()
+    routes.extend(
+        [
+            (
+                "/astrbot_plugin_angel_heart/fonts",
+                font_api.get_status,
+                ["GET"],
+                "长文转图字体：可选字体清单、选中项与就绪状态",
+            ),
+            (
+                "/astrbot_plugin_angel_heart/fonts/select/<font>",
+                font_api.select,
+                ["POST"],
+                "切换长文转图字体，未就绪时自动开始下载（路径参数 font）",
+            ),
+            (
+                "/astrbot_plugin_angel_heart/fonts/upload/<font>",
+                font_api.upload,
+                ["POST"],
+                "上传自定义字体文件（路径参数 font 传 custom，表单字段 file）",
+            ),
+            (
+                "/astrbot_plugin_angel_heart/fonts/upload",
+                font_api.upload,
+                ["POST"],
+                "上传自定义字体文件（字体名从 query 或表单读取，兼容旧版）",
+            ),
+            (
+                "/astrbot_plugin_angel_heart/fonts/fetch",
+                font_api.fetch,
+                ["POST"],
+                "手动触发一次字体下载",
+            ),
+        ]
+    )
 
     if prompt_settings is not None:
         prompt_api = PromptSettingsAPI(prompt_settings)
@@ -556,3 +778,89 @@ class PromptSettingsAPI:
             custom_prompt=payload.get("custom_prompt"),
         )
         return _ok(snapshot, "已保存")
+
+
+def _reject_unknown_font(key: str):
+    """字体名非法就返回错误信封，合法返回 None。上传两条路由共用同一句文案。"""
+    from ..core import font_manager as fm
+
+    if key in fm.FONTS:
+        return None
+    return _err("没有这款字体，自定义字体请上传到自定义款")
+
+
+class FontAPI:
+    """长文转图字体的状态查询、切换、上传与手动下载。
+
+    字体不随插件分发：三款内置字体由 WebUI 选中后自动从 GitHub 下载，部署环境
+    连不上 GitHub 时，可以上传一份自己的字体文件（落 custom 款）。
+    """
+
+    async def get_status(self):
+        from ..core import font_manager as fm
+
+        return _ok(fm.status_snapshot())
+
+    async def select(self, font: str = ""):
+        from ..core import font_manager as fm
+
+        # 新版桥接禁止 endpoint 里出现 ?，字体名只能走路径参数；没有无参路由，
+        # 所以这里不做 query 兜底。
+        key = (font or "").strip()
+        try:
+            snapshot = fm.select_font(key)
+        except ValueError as exc:
+            return _err(str(exc))
+        if snapshot.get("started"):
+            return _ok(snapshot, "已切换，正在下载")
+        spec = fm.FONTS.get(key, {})
+        if not spec.get("url") and not snapshot.get("ready"):
+            return _ok(snapshot, "已切换，上传字体文件后生效")
+        return _ok(snapshot, "已切换")
+
+    async def upload(self, font: str = ""):
+        from ..core import font_manager as fm
+
+        # 新版桥接禁止 endpoint 里出现 ?，字体名走路径参数；无参路由再从 query
+        # 与表单兜底，兼容旧版 /api/plug 直连。`weight` 是这块还叫「字重」时的
+        # 历史参数名，对外已是既成契约，改它会断掉旧调用，所以只留不推。
+        key = (font or _get_query("weight") or "").strip()
+        # 先校验字体名再取文件：参数校验廉价且必须排在取文件之前，非法字体名的
+        # 报错才不会被「缺文件」盖掉。
+        rejected = _reject_unknown_font(key)
+        if rejected is not None:
+            return rejected
+
+        upload = await _get_upload("file")
+        if upload is None:
+            return _err("缺少上传文件（表单字段名必须是 file）")
+        if not key:
+            try:
+                form = await request.form()
+                key = str(form.get("weight") or "").strip()
+            except Exception:
+                key = ""
+        rejected = _reject_unknown_font(key)
+        if rejected is not None:
+            return rejected
+
+        try:
+            data = await fm.install_font(key, upload)
+        except ValueError as exc:
+            return _err(str(exc))
+        except Exception as exc:
+            logger.warning(f"AngelHeart: 字体上传失败: {exc}", exc_info=True)
+            return _err(f"字体保存失败: {exc}", 500)
+        return _ok(data, "字体已保存")
+
+    async def fetch(self):
+        from ..core import font_manager as fm
+
+        if not fm.FONTS[fm.selected_font()]["url"]:
+            return _ok(fm.status_snapshot(), "这一款只能上传，没法下载")
+        started = fm.start_download_now()
+        snapshot = fm.status_snapshot()
+        snapshot["started"] = started
+        if started:
+            return _ok(snapshot, "已开始下载")
+        return _ok(snapshot, "冷却中，请稍后再试")

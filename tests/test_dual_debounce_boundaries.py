@@ -1095,6 +1095,7 @@ class TestEventWakeDetection:
         self.config = make_config()
         self.angel_context = MagicMock()
         self.angel_context.silenced_until = {}
+        self.angel_context.last_alias_wake_time = {}
         self.checker = StatusChecker(self.config, self.angel_context)
 
     def test_wake_by_alias(self):
@@ -1102,8 +1103,13 @@ class TestEventWakeDetection:
         assert self.checker.is_event_wake(e) is True
 
     def test_wake_by_alias_case_insensitive(self):
-        config = make_config(wake_reply_overrides={"alias": "AngelHeart|草王"})
-        checker = StatusChecker(config, MagicMock(silenced_until={}))
+        config = make_config(
+            wake_reply_overrides={"alias": "AngelHeart|草王", "alias_wake_cooldown_seconds": 0}
+        )
+        angel_context = MagicMock()
+        angel_context.silenced_until = {}
+        angel_context.last_alias_wake_time = {}
+        checker = StatusChecker(config, angel_context)
         e = DummyEvent("w1", message_str="angelheart 在吗")
         assert checker.is_event_wake(e) is True
         e = DummyEvent("w1", message_str="aNgElHeArT 帮我看下")
@@ -1284,6 +1290,8 @@ class TestSecretaryActivation:
         assert event.get_extra("angelheart_decision_context")["boundary_message_id"] == "boundary-2"
         assert decision.should_reply is True
         assert decision.reply_strategy == "必须回应"
+        # 门闩已定，分析模型不该被请求：它的输出对结果没有决定权
+        secretary.perform_analysis.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_must_reply_ignores_force_reply_configuration(self):
@@ -1322,6 +1330,8 @@ class TestSecretaryActivation:
         decision = await secretary.handle_message_by_state(DummyEvent("mention"))
         assert decision.should_reply is True
         assert decision.reply_strategy == "必须回应"
+        # 门闩已定，分析模型不该被请求：它的输出对结果没有决定权
+        secretary.perform_analysis.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_empty_message_str_no_longer_short_circuits(self):
@@ -2036,7 +2046,7 @@ class TestRuntimeCleanup:
                 self.released = asyncio.Event()
                 self.calls = 0
 
-            @track_runtime_handler
+            @track_runtime_handler(owns_pipeline=True)
             async def handler(self, _event):
                 self.calls += 1
                 self.started.set()
@@ -2082,8 +2092,12 @@ class TestRuntimeCleanup:
             def __init__(self):
                 self._runtime_tasks = RuntimeTaskTracker()
 
-            @track_runtime_handler
+            @track_runtime_handler(owns_pipeline=True)
             async def handler(self, _event):
+                return None
+
+            @track_runtime_handler
+            async def lifecycle_hook(self, _event):
                 return None
 
         owner = RuntimeOwner()
@@ -2093,6 +2107,7 @@ class TestRuntimeCleanup:
 
         async def pipeline():
             await owner.handler(event)
+            await owner.lifecycle_hook(event)
             provider_started.set()
             try:
                 await asyncio.Event().wait()
@@ -2122,7 +2137,7 @@ class TestRuntimeCleanup:
                 self._runtime_tasks = RuntimeTaskTracker()
                 self.calls = 0
 
-            @track_runtime_handler
+            @track_runtime_handler(owns_pipeline=True)
             async def handler(self, _event):
                 self.calls += 1
 
@@ -2149,7 +2164,7 @@ class TestRuntimeCleanup:
                 self.started = asyncio.Event()
                 self.cancelled = asyncio.Event()
 
-            @track_runtime_handler
+            @track_runtime_handler(owns_pipeline=True)
             async def handler(self, _event):
                 self.started.set()
                 try:
@@ -2170,3 +2185,154 @@ class TestRuntimeCleanup:
         assert pipeline_task.done()
         assert owner._runtime_tasks._children == {}
         assert owner._runtime_tasks._pipelines == {}
+
+    @pytest.mark.asyncio
+    async def test_completed_borrowed_hook_does_not_cancel_external_scheduler(self):
+        from astrbot_plugin_angel_heart.core.runtime_task_tracker import (
+            RuntimeTaskTracker,
+            track_runtime_handler,
+        )
+
+        class RuntimeOwner:
+            def __init__(self):
+                self._runtime_tasks = RuntimeTaskTracker()
+
+            @track_runtime_handler
+            async def lifecycle_hook(self, _event):
+                return None
+
+        owner = RuntimeOwner()
+        event = DummyEvent("external-scheduled-post")
+        hook_completed = asyncio.Event()
+        next_tick = asyncio.Event()
+        scheduler_continued = asyncio.Event()
+
+        async def external_scheduler():
+            await owner.lifecycle_hook(event)
+            hook_completed.set()
+            await next_tick.wait()
+            scheduler_continued.set()
+            await asyncio.Event().wait()
+
+        scheduler = asyncio.create_task(external_scheduler())
+        try:
+            await hook_completed.wait()
+            await owner._runtime_tasks.stop()
+            assert not scheduler.done()
+            assert not event.is_stopped()
+            next_tick.set()
+            await asyncio.wait_for(scheduler_continued.wait(), timeout=1)
+            assert owner._runtime_tasks._children == {}
+            assert owner._runtime_tasks._pipelines == {}
+        finally:
+            scheduler.cancel()
+            await asyncio.gather(scheduler, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    async def test_active_borrowed_hook_stops_child_without_cancelling_scheduler(self):
+        from astrbot_plugin_angel_heart.core.runtime_task_tracker import (
+            RuntimeTaskTracker,
+            track_runtime_handler,
+        )
+
+        class RuntimeOwner:
+            def __init__(self):
+                self._runtime_tasks = RuntimeTaskTracker()
+                self.started = asyncio.Event()
+                self.released = asyncio.Event()
+
+            @track_runtime_handler
+            async def lifecycle_hook(self, _event):
+                self.started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    self.released.set()
+
+        owner = RuntimeOwner()
+        event = DummyEvent("external-active-post")
+        scheduler_continued = asyncio.Event()
+
+        async def external_scheduler():
+            await owner.lifecycle_hook(event)
+            scheduler_continued.set()
+            await asyncio.Event().wait()
+
+        scheduler = asyncio.create_task(external_scheduler())
+        try:
+            await owner.started.wait()
+            await owner._runtime_tasks.stop()
+            await asyncio.wait_for(scheduler_continued.wait(), timeout=1)
+            assert not scheduler.done()
+            assert owner.released.is_set()
+            assert event.is_stopped()
+            assert owner._runtime_tasks._children == {}
+            assert owner._runtime_tasks._pipelines == {}
+        finally:
+            scheduler.cancel()
+            await asyncio.gather(scheduler, return_exceptions=True)
+
+    @pytest.mark.asyncio
+    async def test_stopped_borrowed_hook_rejects_call_and_stops_event(self):
+        from astrbot_plugin_angel_heart.core.runtime_task_tracker import (
+            RuntimeTaskTracker,
+            track_runtime_handler,
+        )
+
+        class RuntimeOwner:
+            def __init__(self):
+                self._runtime_tasks = RuntimeTaskTracker()
+                self.calls = 0
+
+            @track_runtime_handler
+            async def lifecycle_hook(self, _event):
+                self.calls += 1
+
+        owner = RuntimeOwner()
+        await owner._runtime_tasks.stop()
+        event = DummyEvent("stopped-borrowed-hook")
+
+        assert await owner.lifecycle_hook(event) is None
+        assert event.is_stopped()
+        assert owner.calls == 0
+        assert owner._runtime_tasks._children == {}
+        assert owner._runtime_tasks._pipelines == {}
+
+    @pytest.mark.asyncio
+    async def test_reentrant_entry_cannot_lease_owned_handler_child_as_pipeline(self):
+        from astrbot_plugin_angel_heart.core.runtime_task_tracker import (
+            RuntimeTaskTracker,
+            track_runtime_handler,
+        )
+
+        class RuntimeOwner:
+            def __init__(self):
+                self._runtime_tasks = RuntimeTaskTracker()
+                self.nested_returned = asyncio.Event()
+
+            @track_runtime_handler(owns_pipeline=True)
+            async def nested_entry(self, _event):
+                return None
+
+            @track_runtime_handler(owns_pipeline=True)
+            async def entry(self, event):
+                await self.nested_entry(event)
+                self.nested_returned.set()
+                await asyncio.Event().wait()
+
+        owner = RuntimeOwner()
+        event = DummyEvent("reentrant-owned-entry")
+        pipeline = asyncio.create_task(owner.entry(event))
+        try:
+            await owner.nested_returned.wait()
+            assert list(owner._runtime_tasks._pipelines) == [pipeline]
+            assert not (
+                owner._runtime_tasks._children.keys()
+                & owner._runtime_tasks._pipelines.keys()
+            )
+            await owner._runtime_tasks.stop()
+            assert event.is_stopped()
+            assert pipeline.done()
+        finally:
+            pipeline.cancel()
+            await asyncio.gather(pipeline, return_exceptions=True)

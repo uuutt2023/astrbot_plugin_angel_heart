@@ -6,7 +6,30 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from astrbot_plugin_angel_heart.core.utils import strip_period_before_newline
+from astrbot_plugin_angel_heart.core.utils import (
+    clean_text_for_send,
+    strip_period_before_newline,
+)
+
+
+class TestCleanTextForSend:
+    def test_markdown_stripped_when_enabled(self):
+        assert clean_text_for_send("**加粗** 和 `代码`", markdown=True) == "加粗 和 代码"
+
+    def test_markdown_kept_when_disabled(self):
+        assert clean_text_for_send("**加粗**", markdown=False) == "**加粗**"
+
+    def test_period_stripped_when_enabled(self):
+        assert (
+            clean_text_for_send("你好。\n明天见。", markdown=False, period=True)
+            == "你好\n明天见。"
+        )
+
+    def test_period_kept_when_disabled(self):
+        assert clean_text_for_send("你好。\n明天见。", markdown=False) == "你好。\n明天见。"
+
+    def test_empty_text(self):
+        assert clean_text_for_send("") == ""
 
 
 class TestStripPeriodBeforeNewline:
@@ -41,7 +64,7 @@ class TestHookStripsPeriodBeforeNewline:
         plugin = object.__new__(AngelHeartPlugin)
 
         class _FakeRuntimeTasks:
-            async def run(self, event, fn):
+            async def run(self, event, fn, *, owns_pipeline=False):
                 return await fn()
 
         plugin._runtime_tasks = _FakeRuntimeTasks()
@@ -51,6 +74,7 @@ class TestHookStripsPeriodBeforeNewline:
         plugin._is_upstream_command_event = MagicMock(return_value=False)
         plugin._is_astrbot_error_message = MagicMock(return_value=False)
         plugin.angel_context = MagicMock()
+        plugin.angel_context.silenced_until = {}
         plugin.angel_context.debounce_manager.charge_reply_energy = AsyncMock()
 
         event = MagicMock()
@@ -71,7 +95,7 @@ class TestHookStripsPeriodBeforeNewline:
         plugin = object.__new__(AngelHeartPlugin)
 
         class _FakeRuntimeTasks:
-            async def run(self, event, fn):
+            async def run(self, event, fn, *, owns_pipeline=False):
                 return await fn()
 
         plugin._runtime_tasks = _FakeRuntimeTasks()
@@ -81,6 +105,7 @@ class TestHookStripsPeriodBeforeNewline:
         plugin._is_upstream_command_event = MagicMock(return_value=False)
         plugin._is_astrbot_error_message = MagicMock(return_value=False)
         plugin.angel_context = MagicMock()
+        plugin.angel_context.silenced_until = {}
         plugin.angel_context.debounce_manager.charge_reply_energy = AsyncMock()
 
         event = MagicMock()
@@ -101,7 +126,7 @@ class TestHookStripsPeriodBeforeNewline:
         plugin = object.__new__(AngelHeartPlugin)
 
         class _FakeRuntimeTasks:
-            async def run(self, event, fn):
+            async def run(self, event, fn, *, owns_pipeline=False):
                 return await fn()
 
         plugin._runtime_tasks = _FakeRuntimeTasks()
@@ -109,6 +134,7 @@ class TestHookStripsPeriodBeforeNewline:
         plugin.config_manager.strip_period_before_newline = True
         plugin._is_upstream_command_event = MagicMock(return_value=True)
         plugin.angel_context = MagicMock()
+        plugin.angel_context.silenced_until = {}
         plugin.angel_context.debounce_manager.charge_reply_energy = AsyncMock()
 
         event = MagicMock()
@@ -134,7 +160,7 @@ class TestStreamingSendState:
         plugin = object.__new__(AngelHeartPlugin)
 
         class _FakeRuntimeTasks:
-            async def run(self, event, fn):
+            async def run(self, event, fn, *, owns_pipeline=False):
                 return await fn()
 
         plugin._runtime_tasks = _FakeRuntimeTasks()

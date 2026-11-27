@@ -8,6 +8,7 @@ AngelHeart插件 - 天使心智能群聊/私聊交互插件
 - 私聊：只缓存，主框架队列（无法向运行中子代理注入消息）
 """
 
+import asyncio
 import time
 import json
 import os
@@ -22,13 +23,14 @@ from astrbot.core.star.filter.command import CommandFilter
 from astrbot.core.star.filter.command_group import CommandGroupFilter
 
 from astrbot.api import logger
-from astrbot.core.message.components import Plain, At, AtAll, Reply, Poke
+from astrbot.core.message.components import Plain, At, AtAll, Reply, Poke, Image
 
 from .core.config_manager import ConfigManager
 from .core.config_migration import run_migration
+from .core.quote_target import parse_prefix_marker, strip_prefix_marker
 from .roles.front_desk import FrontDesk
 from .roles.secretary import Secretary
-from .core.utils import strip_markdown, strip_period_before_newline
+from .core.utils import clean_text_for_send
 from .core.utils.message_utils import (
     extract_completed_agent_messages,
     serialize_agent_run_message,
@@ -37,6 +39,8 @@ from .core.angel_heart_context import AngelHeartContext
 from .core.chat_profile import ChatProfileStore
 from .core.runtime_task_tracker import RuntimeTaskTracker, track_runtime_handler
 from .tools.image_understanding import AngelDescribeImageTool
+from .core.long_image_render import render_long_text_image
+from .core.font_manager import ensure_fonts, shutdown_fonts
 
 # 在框架加载 schema 之前执行配置迁移
 run_migration()
@@ -66,7 +70,9 @@ class AngelHeartPlugin(Star):
         self.config = config if isinstance(config, dict) else {}
         self.config_manager = ConfigManager(self.config)
         self.context = context
-        self._whitelist_cache = self._prepare_whitelist()
+        # 白名单派生集合：按配置版本懒重建，热保存后下一轮自动跟上
+        self._whitelist_cache: set = set()
+        self._whitelist_token = None
         self._runtime_tasks = RuntimeTaskTracker()
 
         # -- 获取插件数据目录 --
@@ -126,6 +132,7 @@ class AngelHeartPlugin(Star):
                 config=self.config,
                 plugin=self,
                 prompt_settings=self.prompt_settings,
+                request_ring=self.angel_context.request_ring,
             )
             logger.info("AngelHeart: 已注册群聊配置 WebUI API 路由")
         except Exception as e:  # pragma: no cover - 兼容旧版 AstrBot
@@ -138,7 +145,7 @@ class AngelHeartPlugin(Star):
         filter.EventMessageType.GROUP_MESSAGE | filter.EventMessageType.PRIVATE_MESSAGE,
         priority=-10,
     )
-    @track_runtime_handler
+    @track_runtime_handler(owns_pipeline=True)
     async def smart_reply_handler(
         self, event: AstrMessageEvent, *args: Any, **kwargs: Any
     ) -> None:
@@ -195,7 +202,7 @@ class AngelHeartPlugin(Star):
         # 白名单检查：如果启用了白名单，非白名单会话不接管上下文
         if self.config_manager.whitelist_enabled:
             plain_chat_id = self._get_plain_chat_id(chat_id)
-            if plain_chat_id not in self._whitelist_cache:
+            if plain_chat_id not in self._ensure_whitelist():
                 return
 
         if self._is_private_chat(chat_id):
@@ -211,7 +218,12 @@ class AngelHeartPlugin(Star):
                 )
                 return
 
-        await self.front_desk.rewrite_prompt_for_llm(chat_id, event, req)
+        await self.front_desk.rewrite_prompt_for_llm(
+            chat_id,
+            event,
+            req,
+            allow_quote_target=not self._is_upstream_command_event(event),
+        )
 
     @register_on_agent_done()
     @track_runtime_handler
@@ -220,6 +232,22 @@ class AngelHeartPlugin(Star):
     ):
         """只在 Agent 完成后一次性记录本事件新增的完整 assistant/tool 链。"""
         chat_id = event.unified_msg_origin
+
+        # 本轮没有可发送内容时立刻收口：空内容会被框架跳过发送，
+        # after_message_sent 不再触发，账本会一直挂在 running。
+        try:
+            response_text = str(
+                getattr(response, "completion_text", "") or ""
+            ).strip()
+            if not response_text and not self._has_sendable_content(
+                getattr(response, "result_chain", None)
+            ):
+                self._close_work_on_empty_result(
+                    event, chat_id, "Agent 结束但无可发送内容"
+                )
+        except Exception as e:
+            logger.debug(f"AngelHeart[{chat_id}]: 完成点空内容判定失败: {e}")
+
         try:
             completed_messages = extract_completed_agent_messages(
                 getattr(run_context, "messages", None),
@@ -273,29 +301,29 @@ class AngelHeartPlugin(Star):
     def on_config_saved(self):
         """WebUI 保存全局配置后的热生效钩子。
 
-        ConfigManager 持有 config dict 引用，其余组件动态读取自动生效；
-        此处只刷新显式缓存：prompt 模板（依赖 is_reasoning_model）与白名单。
+        配置值一律动态读取，热保存即生效；这里只递增配置版本，让按版本懒
+        重建的派生状态（分析器输出契约、白名单集合）在下一轮自动刷新。
         """
+        self.config_manager.mark_changed()
         self.secretary.llm_analyzer.reload_config(self.config_manager)
         self._whitelist_cache = self._prepare_whitelist()
+
         logger.info(
             f"AngelHeart: 配置已保存并即时生效。助理休息: {self.config_manager.waiting_time}秒"
         )
 
     def reload_config(self, new_config: dict):
-        """重新加载配置"""
-        self.config_manager = ConfigManager(new_config or {})
-        # 群聊独立配置模板存储保持同一实例，重新挂载
-        self.config_manager.attach_profile_store(self.profile_store)
-        # 更新角色与调度器的配置管理器
-        self.secretary.config_manager = self.config_manager
-        self.front_desk.config_manager = self.config_manager
-        self.front_desk.status_checker.config_manager = self.config_manager
-        self.angel_context.config_manager = self.config_manager
-        self.angel_context.debounce_manager.config_manager = self.config_manager
-        # 重新加载LLM分析器的配置
-        self.secretary.llm_analyzer.reload_config(self.config_manager)
-        self._whitelist_cache = self._prepare_whitelist()
+        """重新加载配置：原地更新共享配置对象，不新造配置管理器。
+
+        各组件（媒体缓存、钓鱼回复、工作账本等）持有的都是同一个
+        ConfigManager 引用，换实例会让没逐个改引用的组件继续读旧配置。
+        原地更新键值后，所有读取点下一轮就吃到新值。
+        """
+        data = new_config if isinstance(new_config, dict) else {}
+        if data is not self.config:
+            self.config.clear()
+            self.config.update(data)
+        self.on_config_saved()
 
         logger.info(
             f"AngelHeart: 配置已更新。助理休息: {self.config_manager.waiting_time}秒，"
@@ -373,6 +401,15 @@ class AngelHeartPlugin(Star):
                 )
                 return False
 
+            if (
+                not self._is_private_chat(chat_id)
+                and str(event.get_sender_id()).strip()
+                in self.config_manager.for_chat(chat_id).ignored_sender_ids
+            ):
+                logger.debug(f"AngelHeart[{chat_id}]: 发送者命中忽略名单，停止本次群聊事件。")
+                event.stop_event()
+                return False
+
             blocked_by_provider_wake_prefix = self._is_blocked_by_provider_wake_prefix(event)
             event.set_extra(
                 "angelheart_blocked_by_provider_wake_prefix",
@@ -444,7 +481,7 @@ class AngelHeartPlugin(Star):
             # 3. (可选) 检查白名单
             if self.config_manager.whitelist_enabled:
                 plain_chat_id = self._get_plain_chat_id(chat_id)
-                if plain_chat_id not in self._whitelist_cache:
+                if plain_chat_id not in self._ensure_whitelist():
                     logger.debug(f"AngelHeart[{chat_id}]: 会话未在白名单中, 已忽略")
                     return False
 
@@ -458,13 +495,68 @@ class AngelHeartPlugin(Star):
             )
             return False  # 异常时保守处理，不处理消息
 
+    def _clean_outgoing_text(self, text: str) -> str:
+        """按当前开关清洗一条外发纯文本。
+
+        常规回复与工具直发共用这一份口径，两者的开关也必须是同一组。
+        """
+        return clean_text_for_send(
+            text,
+            markdown=self.config_manager.strip_markdown_enabled,
+            period=self.config_manager.strip_period_before_newline,
+        )
+
+    @filter.on_using_llm_tool()
+    async def clean_tool_sent_text(
+        self, event: AstrMessageEvent, tool, tool_args, *args, **kwargs
+    ):
+        """工具直发消息不经过发送前管线，这里补上同一套文本清理。
+
+        `send_message_to_user` 由 ToolExecutor 直接发出去，`on_decorating_result`
+        那条路一概不走：`[#n]` 标记会原样出现在群里，Markdown 也不清洗。钩子拿到的
+        tool_args 就是随后展开执行的同一个 dict，就地改写即可生效。
+        闭嘴期间同样在这里拦下，工具不该成为闭嘴的后门。
+        """
+        try:
+            if getattr(tool, "name", "") != "send_message_to_user":
+                return
+
+            messages = (tool_args or {}).get("messages")
+            if not isinstance(messages, list):
+                return
+
+            chat_id = event.unified_msg_origin
+            if self.angel_context.silenced_until.get(chat_id, 0) > time.time():
+                tool_args["messages"] = []
+                logger.info(
+                    f"AngelHeart[{chat_id}]: 处于闭嘴状态，拦下工具直发的消息。"
+                )
+                return
+
+            for item in messages:
+                if not isinstance(item, dict) or item.get("type") != "plain":
+                    continue
+                text = item.get("text")
+                if not isinstance(text, str) or not text:
+                    continue
+
+                stripped = strip_prefix_marker(text)
+                if stripped != text:
+                    logger.debug(
+                        f"AngelHeart[{chat_id}]: 工具发送剥离引用标记: '{text[:40]}...'"
+                    )
+                item["text"] = self._clean_outgoing_text(stripped)
+        except Exception as e:
+            logger.warning(f"清洗工具发送参数失败，保持原样: {e}")
+
     @filter.on_decorating_result(priority=200)
     @track_runtime_handler
     async def strip_markdown_on_decorating_result(
         self, event: AstrMessageEvent, *args, **kwargs
     ):
         """
-        在消息发送前，对消息链中的文本内容进行Markdown清洗，并检测错误信息。
+        发送前的统一收口：错误信息拦截、闭嘴拦截、引用目标、文本清洗、
+        能量结算与长回复转图。
         """
         chat_id = event.unified_msg_origin
         try:
@@ -498,57 +590,194 @@ class AngelHeartPlugin(Star):
                 result = event.get_result()
                 if result:
                     result.chain = []  # 清空消息链
+                # 链清空后发送环节被跳过，发送后钩子不再触发，这里先收口
+                self._close_work_on_empty_result(
+                    event, chat_id, "检测到错误信息，已清空消息链"
+                )
                 return
 
-            # 2. 遍历消息链中的每个元素，进行 Markdown 清洗
-            # 只处理 Plain 文本组件，保持其他组件不变
-            if self.config_manager.strip_markdown_enabled:
-                for i, component in enumerate(message_chain):
-                    if isinstance(component, Plain):
-                        original_text = component.text
-                        if original_text:
-                            try:
-                                cleaned_text = strip_markdown(original_text)
+            # 2. 闭嘴状态：回复生成期间被掌嘴的，这一条不外发
+            if self.angel_context.silenced_until.get(chat_id, 0) > time.time():
+                logger.info(f"AngelHeart[{chat_id}]: 处于闭嘴状态，本条回复不外发。")
+                result = event.get_result()
+                if result:
+                    result.chain = []
+                self._close_work_on_empty_result(
+                    event, chat_id, "闭嘴状态，已拦截发送"
+                )
+                return
 
-                                # 只有在清洗结果有效且真正改变了内容时才替换
-                                if (
-                                    cleaned_text
-                                    and cleaned_text.strip()
-                                    and cleaned_text != original_text
-                                ):
-                                    # 替换整个 Plain 组件对象，但保持其他组件不变
-                                    message_chain[i] = Plain(text=cleaned_text)
-                                    logger.debug(
-                                        f"AngelHeart[{chat_id}]: 已清洗文本组件: '{original_text[:50]}...' -> '{cleaned_text[:50]}...'"
-                                    )
-                                # 如果清洗结果相同或为空，保持原组件不变
-                            except (AttributeError, ValueError) as e:
-                                logger.warning(
-                                    f"AngelHeart[{chat_id}]: 文本清洗失败: {e}，保持原文本"
-                                )
-            else:
-                logger.debug(f"AngelHeart[{chat_id}]: Markdown清洗已禁用，跳过清洗步骤。")
+            # 3. 引用目标：解析标记、按间隔判断是否插入 Reply
+            # 顺序固定在 Markdown 清洗与字数扣能之前，标记不会计入回复字数。
+            try:
+                self._apply_quote_target(event, chat_id, message_chain)
+            except Exception as e:
+                logger.warning(
+                    f"AngelHeart[{chat_id}]: 引用目标处理失败，继续原有输出清理: {e}"
+                )
 
-            # 3. 句末句号清理：换行符之前的中文句号清理掉
-            if self.config_manager.strip_period_before_newline:
-                for i, component in enumerate(message_chain):
-                    if isinstance(component, Plain):
-                        original_text = component.text
-                        if original_text:
-                            cleaned_text = strip_period_before_newline(original_text)
-                            if cleaned_text != original_text:
-                                message_chain[i] = Plain(text=cleaned_text)
-                                logger.debug(
-                                    f"AngelHeart[{chat_id}]: 已清理句末句号: '{original_text[:50]}...' -> '{cleaned_text[:50]}...'"
-                                )
+            # 4. 文本清洗：Markdown 与句末句号，各按开关，只动 Plain 组件
+            for i, component in enumerate(message_chain):
+                if not isinstance(component, Plain) or not component.text:
+                    continue
+                original_text = component.text
+                try:
+                    cleaned_text = self._clean_outgoing_text(original_text)
+                except (AttributeError, ValueError) as e:
+                    logger.warning(
+                        f"AngelHeart[{chat_id}]: 文本清洗失败: {e}，保持原文本"
+                    )
+                    continue
+                if cleaned_text != original_text:
+                    message_chain[i] = Plain(text=cleaned_text)
+                    logger.debug(
+                        f"AngelHeart[{chat_id}]: 已清洗文本组件: '{original_text[:50]}...' -> '{cleaned_text[:50]}...'"
+                    )
 
+            # 5. 按原文结算能量：转图后消息链只剩图片，字符数会归零
             await self.angel_context.debounce_manager.charge_reply_energy(
                 event, message_chain
             )
+
+            # 6. 长回复整条转长图：文字换成图片，避免群里刷屏。
+            #    账本记录的是 run_context.messages 里的原文，这里只替换发送用的消息链。
+            await self._try_convert_long_reply(event, message_chain)
+            # 清洗、扣能、转图之后若已无可发内容，发送环节会被跳过，这里先收口
+            if not self._has_sendable_content(message_chain):
+                self._close_work_on_empty_result(
+                    event, chat_id, "发送前消息链无可发内容"
+                )
             logger.debug(f"AngelHeart[{chat_id}]: 消息链中的Markdown格式清洗完成。")
         except Exception as e:
             logger.error(f"AngelHeart[{chat_id}]: strip_markdown_on_decorating_result 处理异常: {e}", exc_info=True)
             # 不重新抛出异常，避免影响消息发送流程
+
+    # --- 引用目标 ---
+
+    def _apply_quote_target(
+        self, event: AstrMessageEvent, chat_id: str, message_chain
+    ) -> None:
+        """解析正文开头的 [#n]，按编号插入 Reply。
+
+        只认正文最前面那一个标记；正文中段出现的 [#n] 一律当普通文字。
+        标记无论能否查到目标都会剥掉——它不该出现在群里。
+        """
+        # 幂等以「单个结果」为范围：工具链会为同一事件产生多条结果，
+        # 前一段（工具说明）不能把后一段（真正的回答）挡掉。
+        try:
+            result = event.get_result()
+        except Exception:
+            result = None
+        if result is not None and getattr(result, "_angelheart_quote_done", False):
+            return
+
+        plain = next(
+            (component for component in message_chain if isinstance(component, Plain)),
+            None,
+        )
+        if plain is not None:
+            number, rest = parse_prefix_marker(plain.text or "")
+            if number is not None:
+                plain.text = rest
+                target = ""
+                try:
+                    target = (
+                        self.angel_context.conversation_ledger.get_message_id_by_quote_no(
+                            chat_id, number
+                        )
+                    )
+                except Exception as e:
+                    logger.warning(f"AngelHeart[{chat_id}]: 按编号查引用目标失败: {e}")
+                if target and not any(
+                    isinstance(component, Reply) for component in message_chain
+                ):
+                    try:
+                        message_chain.insert(0, Reply(id=target))
+                    except Exception as e:
+                        logger.warning(f"AngelHeart[{chat_id}]: 插入引用失败: {e}")
+                logger.debug(
+                    f"AngelHeart[{chat_id}]: 引用目标 #{number} -> {target or '未命中'}"
+                )
+
+        if result is not None:
+            try:
+                result._angelheart_quote_done = True
+            except Exception:
+                pass
+
+    def _long_image_brand(self) -> str:
+        """页眉左侧显示唤醒名，取 alias 里最长的那一个。"""
+        alias = (self.config_manager.alias or "").strip()
+        candidates = [part.strip() for part in alias.split("|") if part.strip()]
+        return max(candidates, key=len) if candidates else ""
+
+    async def _try_convert_long_reply(self, event: AstrMessageEvent, message_chain) -> bool:
+        """回复文本够长时整条排成长图，超过单页高度就分成多张。
+
+        判定放在 Markdown 清洗之前：清洗会把标题、列表压成纯文本，长图要的
+        正是这些结构。转换失败一律返回 False，让原文本照常发出。
+
+        只替换发送用的消息链；会话账本记的是 run_context.messages 里的原文，
+        图片不会流进历史上下文。
+        """
+        if not self.config_manager.long_text_image_enabled:
+            return False
+
+        # 只处理纯文本消息链：带 @、回复引用、已有图片的回复保持原样
+        if not message_chain or any(
+            not isinstance(component, Plain) for component in message_chain
+        ):
+            return False
+
+        text = "".join(
+            component.text or "" for component in message_chain if isinstance(component, Plain)
+        ).strip()
+        if len(text) < self.config_manager.long_text_image_threshold:
+            return False
+
+        # 字体是转图的前提：没就绪就不转，宁可发原文，也不要让容器里的系统字体
+        # 顶上把字形弄走样。首次未就绪会顺手触发后台下载，这一次不等它。
+        if not await ensure_fonts():
+            logger.debug(
+                f"AngelHeart[{event.unified_msg_origin}]: 字体未就绪，跳过转图"
+            )
+            return False
+
+        # 排版是重 CPU 活，同一时刻只跑一份，避免并发长回复把内存叠起来
+        lock = getattr(self, "_long_image_lock", None)
+        if lock is None:
+            lock = self._long_image_lock = asyncio.Lock()
+
+        try:
+            async with lock:
+                image_paths = await asyncio.to_thread(
+                    render_long_text_image,
+                    text,
+                    brand=self._long_image_brand(),
+                    footer_left=f"共 {len(text)} 字",
+                    footer_right=time.strftime("%Y-%m-%d"),
+                )
+        except Exception as e:
+            logger.error(
+                f"AngelHeart[{event.unified_msg_origin}]: 长回复转图失败，按原文本发送: {e}",
+                exc_info=True,
+            )
+            return False
+
+        if not image_paths:
+            logger.warning(
+                f"AngelHeart[{event.unified_msg_origin}]: 长回复转图没有产出图片，按原文本发送"
+            )
+            return False
+
+        message_chain.clear()
+        for path in image_paths:
+            message_chain.append(Image.fromFileSystem(path))
+        logger.info(
+            f"AngelHeart[{event.unified_msg_origin}]: 长回复已转长图"
+            f"（{len(text)} 字，{len(image_paths)} 张）"
+        )
+        return True
 
     @filter.after_message_sent(priority=100)
     @track_runtime_handler
@@ -705,6 +934,14 @@ class AngelHeartPlugin(Star):
         """预处理白名单，将其转换为 set 以获得 O(1) 的查找性能。"""
         return {str(cid) for cid in self.config_manager.chat_ids}
 
+    def _ensure_whitelist(self) -> set:
+        """按配置版本懒重建白名单集合，配置热保存后自动跟上。"""
+        token = (id(self.config_manager), getattr(self.config_manager, "revision", 0))
+        if token != self._whitelist_token:
+            self._whitelist_cache = self._prepare_whitelist()
+            self._whitelist_token = token
+        return self._whitelist_cache
+
     def _extract_sent_message_content(self, event: AstrMessageEvent) -> str:
         """从事件中提取发送的消息内容"""
         try:
@@ -734,6 +971,52 @@ class AngelHeartPlugin(Star):
             )
 
         return ""
+
+    @staticmethod
+    def _has_sendable_content(chain) -> bool:
+        """消息链里有没有真正能发出去的内容。
+
+        与框架 respond 阶段同口径：空白 Plain、只有 Reply/At 都不算内容。
+        空内容时框架会跳过整个发送环节，after_message_sent 不再触发。
+        """
+        for component in chain or []:
+            name = type(component).__name__
+            if name == "Plain":
+                if str(getattr(component, "text", "") or "").strip():
+                    return True
+                continue
+            if name in {"Reply", "At"}:
+                continue
+            return True
+        return False
+
+    def _close_work_on_empty_result(
+        self, event: AstrMessageEvent, chat_id: str, reason: str
+    ) -> None:
+        """本轮没有可发送内容时立即收口工作账本。
+
+        空内容会被框架跳过发送，after_message_sent 不再触发，账本那条 running
+        无人收尾，同会话后续消息会一直撞 assistant_busy 直到超时。这里主动收口。
+        """
+        try:
+            work_id = ""
+            if hasattr(event, "get_extra"):
+                work_id = str(event.get_extra("angelheart_work_id", "") or "")
+            if not work_id:
+                work_id = self.front_desk._get_event_message_id(event)
+            if not work_id:
+                return
+            self.angel_context.work_ledger.complete_work(
+                chat_id,
+                work_id,
+                status="failed",
+                result_summary=reason,
+            )
+            logger.debug(
+                f"AngelHeart[{chat_id}]: {reason}，已收口工作账本 work_id={work_id}"
+            )
+        except Exception as e:
+            logger.debug(f"AngelHeart[{chat_id}]: 空结果收口工作账本失败: {e}")
 
     def _is_astrbot_error_message(self, text_content: str) -> bool:
         """
@@ -774,4 +1057,7 @@ class AngelHeartPlugin(Star):
         await self._runtime_tasks.stop()
         await self._cleanup_all_waiting_resources()
         await self.secretary.close()
+        # 字体后台下载不归 _runtime_tasks 收口（它不是 handler），单独取消，
+        # 否则插件目录被删后它还在往里面写 .part。
+        await shutdown_fonts()
         logger.info("💖 AngelHeart 插件已终止")
