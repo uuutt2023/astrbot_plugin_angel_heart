@@ -106,6 +106,14 @@ class ConfigManager:
         # 回退到旧的扁平 key
         return self._config.get(key, default)
 
+    def grouped_value(self, group: str, key: str, default=None):
+        """按分组与原始键名读取配置值。
+
+        供按 schema 键名取值的场景使用（如从全局配置复制模板），
+        避免依赖属性名与键名同名。
+        """
+        return self._get_grouped(group, key, default)
+
     # ========== 顶层配置 ==========
 
     @property
@@ -227,6 +235,11 @@ class ConfigManager:
     @property
     def leave_dense_reply(self) -> bool:
         return self._get_grouped("leave_reply", "leave_dense_reply", False)
+
+    @property
+    def leave_lone_reply(self) -> bool:
+        """冷场关怀：一个人连续说话没人理他时，是否去理一句。"""
+        return self._get_grouped("leave_reply", "leave_lone_reply", False)
 
     @property
     def echo_detection_threshold(self) -> int:

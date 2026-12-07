@@ -66,6 +66,29 @@ def _scale_limit_by_confidence(limit: int, confidence: float) -> int:
 from ..core.angel_heart_status import AngelHeartStatus, StatusChecker
 from ..core.debounce_manager import PROCESS, KILL
 
+# 事件上的 prompt 来源标记，供下游插件（如天使之魂）区分正文是否已带抬头。
+PROMPT_REWRITTEN_KEY = "angelheart_prompt_rewritten"
+
+
+def mark_prompt_rewrite_flag(event: Any, rewritten: bool, chat_id: str = "") -> None:
+    """在事件上留下本轮 prompt 是否被本插件重写过的标记。
+
+    三种状态，下游据此判断来源，不用再去猜旁路上下文：
+
+    - ``True``：prompt 确实由本插件重写，正文每行已自带发言人抬头。
+    - ``False``：本插件参与了这一轮判断，但决定不重写（白名单外、开关关闭、
+      没有可用上下文），正文是原生裸文本。
+    - 不写：这个版本没参与判断（旧版插件没有这个标记），下游只能退回旧判据。
+
+    写 False 这一步是必须的：只写 True 时，下游无法区分「明确没重写」和
+    「这个版本根本不知道有这回事」。
+    """
+    try:
+        if hasattr(event, "set_extra"):
+            event.set_extra(PROMPT_REWRITTEN_KEY, rewritten)
+    except Exception as e:
+        logger.debug(f"AngelHeart[{chat_id}]: 写入重写标记失败: {e}")
+
 
 class FrontDesk:
     """
@@ -507,6 +530,10 @@ class FrontDesk:
             and all(
                 isinstance(component, (Plain, Reply)) for component in message_chain
             ),
+            # 纯文字判定（第三种离场应答用）：组件全是文字，没有引用、没有 @、没有图片表情。
+            # 与 echo_eligible 的区别是这里连 Reply 也不放行——要求字面意义上的纯文字。
+            "lone_eligible": bool(body_text.strip())
+            and all(isinstance(component, Plain) for component in message_chain),
             "content": content_list,  # 标准多模态列表
             "sender_id": event.get_sender_id(),
             "sender_name": self._normalize_sender_name(
@@ -2681,6 +2708,7 @@ class FrontDesk:
         preserve_current_image_urls: bool = False,
         current_image_urls: List[str] | None = None,
         extra_image_urls: List[str] | None = None,
+        quote_instruction: str | None = None,
     ):
         """更新请求对象"""
         # 完全覆盖原有的 contexts
@@ -2697,14 +2725,14 @@ class FrontDesk:
                 req.image_urls = []
             self._replace_current_image_attachment_paths(req, current_image_urls or [])
 
-        # 注入系统提示词
-        original_system_prompt = getattr(req, "system_prompt", "")
+        # 注入系统提示词：场景说明与引用协议都放这里，不写进用户消息（不落历史）
+        original_system_prompt = getattr(req, "system_prompt", "") or ""
+        system_parts = [original_system_prompt] if original_system_prompt else []
         if scene_prompt:
-            req.system_prompt = (
-                f"{original_system_prompt}\n\n{scene_prompt.format(alias=alias)}"
-            )
-        else:
-            req.system_prompt = original_system_prompt
+            system_parts.append(scene_prompt.format(alias=alias))
+        if quote_instruction:
+            system_parts.append(quote_instruction)
+        req.system_prompt = "\n\n".join(system_parts)
 
     async def rewrite_prompt_for_llm(
         self,
@@ -2752,10 +2780,12 @@ class FrontDesk:
         conv = self._get_decision_context_for_rewrite(chat_id, event)
         if not conv:
             logger.debug(f"AngelHeart[{chat_id}]: 暂无可用上下文，跳过重构。")
+            mark_prompt_rewrite_flag(event, False, chat_id)
             return
         recent_dialogue, historical_context, _ = conv
         if not recent_dialogue and not historical_context:
             logger.debug(f"AngelHeart[{chat_id}]: 暂无可用上下文，跳过重构。")
+            mark_prompt_rewrite_flag(event, False, chat_id)
             return
 
         context_recent_dialogue, prompt_recent_dialogue = (
@@ -2787,8 +2817,14 @@ class FrontDesk:
         final_prompt_str = self._generate_final_prompt(
             prompt_recent_dialogue, None, alias
         )
-        if manage_quote_target and self._is_valid_final_prompt(final_prompt_str):
-            final_prompt_str = f"{final_prompt_str}\n\n{self.QUOTE_INSTRUCTION}"
+        # 引用协议必须进系统提示词，不能拼在用户消息里：
+        # req.prompt 会被上游写进会话历史，拼一次就污染一条历史消息，
+        # 后续每轮都在历史里重叠一段说明。系统提示词不落历史，只对本轮生效。
+        quote_instruction = (
+            self.QUOTE_INSTRUCTION
+            if manage_quote_target and self._is_valid_final_prompt(final_prompt_str)
+            else None
+        )
 
         # 人格预设对话必须放在账本历史之前；重建过 contexts 时也要补上
         persona_examples = await self._persona_begin_dialogs_for_request(
@@ -2840,10 +2876,16 @@ class FrontDesk:
             preserve_current_image_urls=preserve_current_image_urls,
             current_image_urls=current_image_urls,
             extra_image_urls=extra_image_urls,
+            quote_instruction=quote_instruction,
         )
 
         # 6.1 记录本次请求摘要（只进内存环形队列，供 WebUI 排查请求体问题）
         self._record_request_snapshot(chat_id, req)
+
+        # 明确告诉下游：这一轮的 prompt 由本插件重写过。
+        # 别的插件要靠它区分「正文已带抬头」和「原生裸正文」，
+        # 而不是去猜 angelheart_context 那种旁路上下文是不是同一个意思。
+        mark_prompt_rewrite_flag(event, True, chat_id)
 
         if not self._is_valid_final_prompt(final_prompt_str):
             logger.warning(
