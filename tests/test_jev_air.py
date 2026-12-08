@@ -115,6 +115,36 @@ class TestBuildAirContext:
         assert "repeating them adds nothing" in air
         assert "我刚说过这句" in air
 
+    def test_ignore_image_mode_strips_placeholders_in_own_replies(self):
+        """忽视图片时，助理自己说过的话里的图片占位也要剔掉。"""
+        from astrbot_plugin_angel_heart.core.jev_air import build_air_context
+
+        air = build_air_context(
+            [user_msg(), assistant_msg("给你看这个 [图片] 好看吧")],
+            [],
+            image_mode="ignore",
+        )
+        assert "[图片]" not in air
+        assert "给你看这个" in air and "好看吧" in air
+
+    def test_ignore_image_mode_drops_image_only_own_reply(self):
+        """占位剔掉后一条不剩，这条回复不该再进上下文。"""
+        from astrbot_plugin_angel_heart.core.jev_air import build_air_context
+
+        air = build_air_context(
+            [user_msg(), assistant_msg("[图片]")],
+            [],
+            image_mode="ignore",
+        )
+        assert "repeating them adds nothing" not in air
+
+    def test_default_mode_keeps_placeholders_in_own_replies(self):
+        """没开忽视时占位原样保留，不能误剔。"""
+        from astrbot_plugin_angel_heart.core.jev_air import build_air_context
+
+        air = build_air_context([user_msg(), assistant_msg("看这个 [图片]")], [])
+        assert "[图片]" in air
+
 
 class TestStateIntegration:
     """读空气块进 state。"""

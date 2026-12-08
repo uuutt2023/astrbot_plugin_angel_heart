@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.8.1 - 2026-12-08
+
+### Fixed
+- **开了「忽视图片判断」后秘书决策直接报错**：`jev_air.py` 用了 `jev_images` 的私有正则
+  `_IMAGE_PLACEHOLDER_RE` 却没导入，只要助理自己的历史回复里带图片占位就抛
+  `NameError: name '_IMAGE_PLACEHOLDER_RE' is not defined`，整轮判定失败。改为复用新增的
+  公共函数 `strip_image_placeholders()`，不再跨模块引用私有名。补了三条回归测试
+  （忽视模式剔占位、只剩占位的回复整条丢弃、默认模式不误剔）。
+
 ## 2.8.0 - 2026-12-07
 
 ### Changed

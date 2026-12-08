@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional
 
-from .jev_images import MODE_IGNORE
+from .jev_images import MODE_IGNORE, strip_image_placeholders
 
 # 明确表示「别再说了」的信号词。
 # 只收不容易误判的整句说法：「滚」「够了」这类单字在普通闲聊里太常见，
@@ -193,7 +193,7 @@ def build_air_context(
     replies = assistant_replies(recent_dialogue, historical_context)
     if image_mode == MODE_IGNORE:
         # 图片被忽视时，助理自己说过的话里的图片占位也是无用信息
-        replies = [_IMAGE_PLACEHOLDER_RE.sub(" ", r).strip() for r in replies]
+        replies = [strip_image_placeholders(r) for r in replies]
         replies = [r for r in replies if r]
     if replies:
         lines.append(

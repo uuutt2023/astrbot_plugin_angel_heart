@@ -50,6 +50,11 @@ def message_has_image(msg: Any) -> bool:
     )
 
 
+def strip_image_placeholders(text: str) -> str:
+    """剔除纯文本里的图片占位。"""
+    return _IMAGE_PLACEHOLDER_RE.sub(" ", str(text)).strip()
+
+
 def message_text(msg: Any) -> str:
     """取消息正文，剥掉平台给的通用图片占位。"""
     if not isinstance(msg, dict):
@@ -65,7 +70,7 @@ def message_text(msg: Any) -> str:
         )
     else:
         text = ""
-    return _IMAGE_PLACEHOLDER_RE.sub(" ", text).strip()
+    return strip_image_placeholders(text)
 
 
 def is_image_only(msg: Any) -> bool:
