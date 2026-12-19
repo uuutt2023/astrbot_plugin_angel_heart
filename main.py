@@ -35,6 +35,7 @@ from .core.utils.message_utils import (
     extract_completed_agent_messages,
     serialize_agent_run_message,
 )
+from .collab.memory_collab import read_emotion_context, read_memory_context
 from .core.angel_heart_context import AngelHeartContext
 from .core.chat_profile import ChatProfileStore
 from .core.runtime_task_tracker import RuntimeTaskTracker, track_runtime_handler
@@ -191,6 +192,10 @@ class AngelHeartPlugin(Star):
                     f"AngelHeart[{chat_id}]: 处理 angelheart_context 时发生意外错误: {e}"
                 )
 
+        # 顺带读一下事件总线上可能存在的协作上下文（记忆 / 情感）：
+        # 只用于日志。这些段落由各自的插件负责注入，本插件不碰。
+        self._log_collab_context(chat_id, event)
+
     @filter.on_llm_request(priority=50)
     @track_runtime_handler
     async def delegate_prompt_rewriting(
@@ -316,6 +321,28 @@ class AngelHeartPlugin(Star):
         logger.info(
             f"AngelHeart: 配置已保存并即时生效。助理休息: {self.config_manager.waiting_time}秒"
         )
+
+    def _log_collab_context(self, chat_id: str, event: AstrMessageEvent) -> None:
+        """记录事件总线上可能存在的协作上下文（记忆 / 情感）。
+
+        只读不写：读不到是常态（协作插件没开或本轮还没推送），不报错。
+        """
+        try:
+            emotion = read_emotion_context(event)
+            memory = read_memory_context(event)
+            if emotion is None and memory is None:
+                return
+            emotion_text = ""
+            if emotion is not None:
+                emotion_text = emotion.digest() or "无"
+            logger.debug(
+                f"AngelHeart[{chat_id}]: 协作上下文 - "
+                f"记忆来源={getattr(memory, 'provider', '') or '无'} "
+                f"记忆条数={len(getattr(memory, 'fragments', []) or [])} "
+                f"情感={emotion_text}"
+            )
+        except Exception as e:
+            logger.debug(f"AngelHeart[{chat_id}]: 读取协作上下文失败: {e}")
 
     def reload_config(self, new_config: dict):
         """重新加载配置：原地更新共享配置对象，不新造配置管理器。

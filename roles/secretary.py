@@ -8,9 +8,13 @@ from typing import Dict, List
 
 from ..core.jev_decider import (
     REPLY_MODE_SAMPLE,
-    JevDecider,
     build_decision,
     decide_should_reply,
+)
+from ..core.collab.decision_context import DecisionContextProvider, build_query
+from ..core.collab.jev_context import (
+    DecisionContextJevDecider,
+    decision_context_scope,
 )
 from ..core.jev_images import (
     MODE_CAPTION,
@@ -75,8 +79,12 @@ class Secretary:
         self.llm_analyzer = LLMAnalyzer(context, self.config_manager)
         # 秘书请求也记入同一条请求摘要队列，靠 source 与助理区分
         self.llm_analyzer.request_ring = getattr(angel_context, "request_ring", None)
-        # Jev 决策器：仅在决策方式为 jev / hybrid 时真正发起请求
-        self.jev_decider = JevDecider()
+        # Jev 决策器：仅在决策方式为 jev / hybrid 时真正发起请求。
+        # 用带决策上下文的子类：Jev 的判定逻辑、阈值与配置一律不动，
+        # 只在传输边界给 state 追加一段摘要（ADR-0001）。
+        self.jev_decider = DecisionContextJevDecider()
+        # 协作上下文消费者：只读记忆层与情感插件的摘要，本插件不存这些数据
+        self.decision_context_provider = DecisionContextProvider(self.config_manager)
 
     async def handle_message_by_state(self, event: AstrMessageEvent) -> SecretaryDecision:
         """
@@ -191,17 +199,31 @@ class Secretary:
             except Exception:
                 work_ledger_text = ""
 
+            # 协作上下文摘要（记忆要点 + 情感状态）：只加输入，不改判定逻辑。
+            # 拉不到就是空串，提示词与协作开启前完全一致。
+            decision_context = await self._collect_decision_context(
+                chat_id, event, recent_dialogue
+            )
+
             backend = self.config_manager.decision_backend
             jev_ready = self.config_manager.jev_decision_enabled
             gate_confidence = 0.0
             if backend in ("jev", "hybrid") and jev_ready:
                 if backend == "jev":
                     return await self._decide_by_jev(
-                        recent_dialogue, db_history, chat_id, work_ledger_text
+                        recent_dialogue,
+                        db_history,
+                        chat_id,
+                        work_ledger_text,
+                        decision_context,
                     )
                 # hybrid：Jev 先做廉价门控，没通过就不必再花钱调秘书模型
                 gate, gate_confidence = await self._jev_gate(
-                    recent_dialogue, db_history, chat_id, work_ledger_text
+                    recent_dialogue,
+                    db_history,
+                    chat_id,
+                    work_ledger_text,
+                    decision_context,
                 )
                 if gate is not None:
                     return gate
@@ -212,6 +234,7 @@ class Secretary:
                 recent_dialogue=recent_dialogue,
                 chat_id=chat_id,
                 work_ledger_text=work_ledger_text,
+                decision_context=decision_context,
             )
 
             # hybrid 模式：最终决策由秘书模型给出，但「该不该开口」的把握来自 Jev，
@@ -225,6 +248,30 @@ class Secretary:
             return self._handle_analysis_error(e, "秘书处理过程(超时)", chat_id)
         except Exception as e:
             return self._handle_analysis_error(e, "秘书处理过程", chat_id)
+
+    async def _collect_decision_context(
+        self,
+        chat_id: str,
+        event: AstrMessageEvent | None,
+        recent_dialogue: List[Dict],
+    ) -> str:
+        """拉取协作上下文摘要（记忆要点 + 情感状态）。
+
+        协作层没开、服务没注册或调用失败时都返回空字符串：调用方据此整段
+        省略，决策提示词与协作开启前逐字一致。
+        """
+        provider = self.decision_context_provider
+        if provider is None:
+            return ""
+        try:
+            return await provider.collect(
+                event=event, query=build_query(recent_dialogue)
+            )
+        except Exception as e:
+            logger.debug(
+                f"AngelHeart[{chat_id}]: 协作上下文拉取失败，本轮按无上下文处理: {e}"
+            )
+            return ""
 
     async def _jev_prepare_messages(
         self,
@@ -299,6 +346,7 @@ class Secretary:
         db_history: List[Dict],
         chat_id: str,
         work_ledger_text: str,
+        decision_context: str = "",
     ) -> SecretaryDecision:
         """只用 Jev 决策模型产出决策（不调用轻量秘书模型）。"""
         cfg = self.config_manager.jev_decision
@@ -308,13 +356,14 @@ class Secretary:
         )
         if skip:
             return self._image_only_decision(chat_id)
-        raw = await self.jev_decider.decide(
-            cfg,
-            recent,
-            historical_context=history,
-            alias=alias,
-            work_ledger_text=work_ledger_text,
-        )
+        with decision_context_scope(decision_context):
+            raw = await self.jev_decider.decide(
+                cfg,
+                recent,
+                historical_context=history,
+                alias=alias,
+                work_ledger_text=work_ledger_text,
+            )
         if not raw.get("ok"):
             # Jev 不可用属于可预期的运行状况，只告警降级，不打异常栈
             logger.warning(f"AngelHeart[{chat_id}]: Jev 决策失败：{raw.get('error')}；本轮不回复")
@@ -342,6 +391,7 @@ class Secretary:
         db_history: List[Dict],
         chat_id: str,
         work_ledger_text: str,
+        decision_context: str = "",
     ) -> tuple[SecretaryDecision | None, float]:
         """hybrid 模式的廉价门控：Jev 认为没戏就不必再调秘书模型。
 
@@ -355,13 +405,14 @@ class Secretary:
         )
         if skip:
             return self._image_only_decision(chat_id), 0.0
-        raw = await self.jev_decider.decide(
-            cfg,
-            recent,
-            historical_context=history,
-            alias=self._alias_for(chat_id),
-            work_ledger_text=work_ledger_text,
-        )
+        with decision_context_scope(decision_context):
+            raw = await self.jev_decider.decide(
+                cfg,
+                recent,
+                historical_context=history,
+                alias=self._alias_for(chat_id),
+                work_ledger_text=work_ledger_text,
+            )
         if not raw.get("ok"):
             # 门控本身失败不阻断主流程：放行给秘书模型判断
             logger.warning(
@@ -421,6 +472,8 @@ class Secretary:
     @config_manager.setter
     def config_manager(self, value):
         self._config_manager = value
+        # 协作上下文消费者跟着换配置来源，避免继续读旧配置
+        self.decision_context_provider = DecisionContextProvider(value)
 
     def _handle_analysis_error(self, error: Exception, context: str, chat_id: str) -> SecretaryDecision:
         """
