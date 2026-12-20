@@ -225,9 +225,9 @@ const emit = defineEmits<{
 // 后端文件不动，只在这里覆盖显示，保证原生配置页与插件页互不影响。
 const HINT_OVERRIDES: Record<string, string> = {
   'image_caption_provider_id':
-    '长文或图片转成文字时用哪个模型。主模型只在需要看清某张历史图片细节时才用它；上游自带的看图模型请留空，不然同一张图会被处理两次。',
+    '助理自己看不懂历史图片时，用这个模型帮忙看一眼。AstrBot 已经开了图片转文字就留空，免得同一张图看两遍。',
   'context_compression.max_conversation_tokens':
-    '插件最多攒多少上下文，超过就压缩。实际用的是这里和模型自带上限里更小的那个；填 0 表示不限，完全按模型的来。',
+    '实际整理上限取这里和模型上限中较小的那个；填 0 表示只按模型上限。',
 }
 
 function displayHint(row: FieldRow): string {
@@ -330,7 +330,7 @@ const groups = computed<Group[]>(() => {
   const result: Group[] = []
   if (rootRows.length) {
     // 「常规」组不提供恢复默认（顶层字段无统一默认语义）
-    result.push({ key: '__root__', title: '常规', canReset: false, rows: rootRows, sections: [] })
+    result.push({ key: '__root__', title: '模型设置', canReset: false, rows: rootRows, sections: [] })
   }
   for (const s of sections) {
     s.canReset = props.fallbackValues !== undefined

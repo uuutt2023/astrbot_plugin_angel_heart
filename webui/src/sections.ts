@@ -18,15 +18,15 @@ export interface SectionDef {
 export const GROUP_SECTIONS: Record<string, SectionDef[]> = {
   leave_reply: [
     {
-      label: '应答开关',
+      label: '哪些情况它会主动开口',
       keys: ['leave_echo_reply', 'leave_dense_reply', 'leave_lone_reply'],
     },
     {
-      label: '复读判定',
+      label: '复读怎么算',
       keys: ['echo_detection_threshold', 'echo_detection_window'],
     },
     {
-      label: '热聊判定',
+      label: '热聊怎么算',
       keys: [
         'dense_conversation_threshold',
         'dense_conversation_window',
@@ -34,13 +34,13 @@ export const GROUP_SECTIONS: Record<string, SectionDef[]> = {
       ],
     },
     {
-      label: '触发间隔',
+      label: '两次主动应答的间隔',
       keys: ['familiarity_cooldown_duration'],
     },
   ],
   wake_interaction: [
     {
-      label: '点名与入场',
+      label: '怎么叫它、会不会回',
       keys: [
         'alias',
         'alias_wake_cooldown_seconds',
@@ -51,21 +51,21 @@ export const GROUP_SECTIONS: Record<string, SectionDef[]> = {
       ],
     },
     {
-      label: '沉默控制',
+      label: '什么时候闭嘴、什么时候张嘴',
       keys: ['slap_words', 'speak_words', 'silence_duration'],
     },
     {
-      label: '过滤与戳一戳',
+      label: '忽略谁、戳谁',
       keys: ['ignored_sender_ids', 'poke_on_reply_enabled', 'poke_on_reply_cooldown'],
     },
   ],
   energy: [
     {
-      label: '能量区间',
+      label: '精力的范围',
       keys: ['initial_energy', 'max_energy', 'min_energy'],
     },
     {
-      label: '消耗与恢复',
+      label: '怎么扣、怎么恢复',
       keys: [
         'recovery_per_second',
         'base_reply_cost',
