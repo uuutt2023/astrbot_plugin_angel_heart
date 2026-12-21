@@ -10,8 +10,10 @@ Jev 不生成文本，只回答类型化问题，所以这里的分工是：
 发给决策模型的问题一律用英文（Jev 主训练语言是英文，CJK 精度较低），
 选项 key 也用英文，解析边界再映射回中文，与 LLM 路径的展示保持一致。
 
-传输层复用 oven_multi 的实现思路（core/jev_transport.py）：本地预检、幂等键、
-错误码映射、单轮预算与退避重试。
+传输层（core/jev_transport.py）走 AstrBot 原生判断层（context.decision）：
+协议翻译、幂等去重、余额追踪由宿主的 System One 适配器接管，插件只做
+问题/答案的翻译与失败归类。单轮预算与退避重试仍留在这一层——宿主的
+DecisionService.ask 默认不开启重试，插件自己的重试是唯一一道退避。
 """
 
 from __future__ import annotations
@@ -30,9 +32,7 @@ from .jev_transport import (
     DEFAULT_RETRIES,
     JevClient,
     budget_seconds,
-    new_idempotency_key,
     probability,
-    resolve_proxy,
 )
 from .utils import format_message_for_llm
 
@@ -84,12 +84,14 @@ _STATUS_REASON = {
     "conflict": "上一次请求仍在处理中",
     "invalid_request": "请求体未通过 Jev 校验",
     "invalid_answer": "Jev 返回的答案格式不合法",
+    "invalid_question": "判断题不合宿主契约",
     "rate_limited": "触发 Jev 限流",
     "upstream_error": "Jev 上游故障",
     "overloaded": "Jev 服务过载",
+    "timeout": "判断请求超时",
     "error": "Jev 请求失败",
     "closed": "Jev 客户端已关闭",
-    "unconfigured": "未配置 API Key",
+    "unconfigured": "未配置可用的判断提供商",
 }
 
 
@@ -325,15 +327,17 @@ def guess_topic(recent_dialogue: List[Dict], max_chars: int = 24) -> str:
 class JevDecider:
     """用 Jev 决策模型产出秘书决策。"""
 
-    def __init__(self):
-        self.client = JevClient()
+    def __init__(self, context=None):
+        # context 提供宿主的判断层（context.decision）：
+        # Jev 的地址、Key、模型名都在宿主那边，插件不持有连接信息。
+        self.client = JevClient(context)
 
     def status(self) -> Dict[str, Any]:
-        """返回传输层的可观测状态（调用次数、缓存命中、余额等）。"""
+        """返回传输层的可观测状态（调用次数、错误数等）。"""
         return self.client.status()
 
     async def close(self) -> None:
-        """关闭底层 HTTP 会话。"""
+        """关闭判断客户端。"""
         await self.client.close()
 
     async def decide(
@@ -350,9 +354,6 @@ class JevDecider:
             dict: ok 为 True 时含 probabilities / reply_strategy；失败时含 error。
         """
         cfg = cfg or {}
-        if not resolve_proxy(cfg)[0]:
-            return {"ok": False, "error": "未配置网关代理地址（jev_decision.proxy_url）"}
-
         timeout = budget_seconds(cfg)
         try:
             retries = max(0, min(3, int(cfg.get("retries", DEFAULT_RETRIES))))
@@ -393,8 +394,6 @@ class JevDecider:
         questions = build_questions(str(cfg.get("prompt") or ""))
         deadline = time.monotonic() + timeout
         result: Dict[str, Any] = {"status": "error"}
-        # 一次逻辑调用一把幂等键：重试复用它才不会重复计费。
-        idem = new_idempotency_key()
         for attempt in range(retries + 1):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -402,7 +401,7 @@ class JevDecider:
             try:
                 result = await asyncio.wait_for(
                     self.client.evaluate(
-                        dict(cfg, timeout_sec=timeout), state, questions, idem
+                        dict(cfg, timeout_sec=timeout), state, questions
                     ),
                     timeout=remaining,
                 )
@@ -418,17 +417,20 @@ class JevDecider:
                 break
             if attempt >= retries:
                 break
-            # 服务端已经回过错误（5xx 按文档已退款），下一次用新键重跑：
-            # 复用旧键会撞上「上一把键还在处理中」的 409。
-            # 只有压根没收到响应（请求可能已被受理）时才沿用旧键，避免重复计费。
-            if result.get("http_status"):
-                idem = new_idempotency_key()
+            # 幂等键由宿主接管：原生判断适配器不暴露幂等语义，
+            # 插件这边只按可重试状态退避，不再管键的轮换。
             wait = float(result.get("retry_after") or 0)
             if wait >= deadline - time.monotonic():
                 break
             await asyncio.sleep(min(wait, max(0.0, deadline - time.monotonic())))
 
-        return {"ok": False, "error": describe_failure(result)}
+        return {
+            "ok": False,
+            "error": describe_failure(result),
+            # 没配置判断提供商时，调用方据此回落到秘书模型，
+            # 与旧版「没填网关地址 → 整条 Jev 路径不启用」保持一致。
+            "unconfigured": result.get("status") == "unconfigured",
+        }
 
     @staticmethod
     def _map_answers(answers: Dict[str, Any], bias: float = 0.0) -> Dict[str, Any]:

@@ -8,25 +8,25 @@ SCHEMA = json.loads(
 )
 JEV = SCHEMA["jev_decision"]["items"]
 
-EXPECTED_PROTOCOLS = ["systemone", "decisions", "custom"]
-
-
-def test_proxy_protocol_is_a_fixed_dropdown():
-    item = JEV["proxy_protocol"]
+def test_decision_provider_is_a_provider_selector():
+    """判断提供商走 AstrBot 的判断类选择器：只列判断类型的提供商。"""
+    item = JEV["decision_provider_id"]
     assert item["type"] == "string"
-    assert item["options"] == EXPECTED_PROTOCOLS
-    assert len(item["labels"]) == len(EXPECTED_PROTOCOLS)
-    assert item["default"] == "systemone"
+    assert item["_special"] == "select_provider_decision"
+    assert item["default"] == ""
+    assert item["hint"]
+
+
+def test_gateway_fields_are_gone():
+    """网关地址与协议名随迁移移走：连接信息归宿主的判断提供商。"""
+    for key in ("proxy_url", "proxy_protocol"):
+        assert key not in JEV, f"不该再有网关字段 {key}"
 
 
 def test_client_only_keeps_gateway_address_and_protocol():
-    """Key、地址、协议、超时这些都归网关，插件这边不该再有。"""
+    """Key、地址、协议、超时这些都归宿主，插件这边不该再有。"""
     for key in ("api_key", "base_url", "api_format", "endpoint_path", "model", "timeout_sec", "retries"):
         assert key not in JEV, f"客户端不该再有 {key}"
-
-
-def test_gateway_address_is_still_configurable():
-    assert JEV["proxy_url"]["type"] == "string"
 
 
 def test_jev_prompt_is_customizable():

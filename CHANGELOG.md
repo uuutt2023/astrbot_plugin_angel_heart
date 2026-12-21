@@ -1,5 +1,36 @@
 # Changelog
 
+## 2.9.0 - 2026-12-21
+
+Jev 决策链路从「Jev 决策网关」迁移到 AstrBot 原生判断层（Decision Provider）。
+需要 AstrBot ≥ 4.29.4。
+
+### Changed
+- **判定请求改走宿主判断层**：不再依赖 `astrbot_plugin_jev_gateway`，插件也不再向任何地址发 HTTP。
+  `core/jev_transport.py` 重写为翻译层——判读层的 `noul` / `choice` 问题描述对应到宿主的
+  `DecisionBooleanQuestion` / `DecisionChoiceQuestion`，宿主的 `DecisionService.ask` 一次问完四道题；
+  宿主回来的答案再翻译回判读层认得的 `{"noul": 概率}` / `{"choice": 选项 key}`，
+  **判读层一行都不用改**，概率口径、阈值门控、抽样逻辑全部原样保留。
+  协议翻译、响应校验、余额追踪由宿主的 System One 适配器接管。
+- **配置项迁移**：「网关代理地址」与「请求协议」两项移除，改为「判断提供商」
+  （`decision_provider_id`，`_special: select_provider_decision`，只列判断类型的提供商）。
+  留空＝用宿主当前启用的判断提供商，日志里会提示「未显式指定」。
+  「Jev 提示词」「概率判定方式」「回复倾向」与三个阈值这些语义配置一项没变。
+- **失败归类与日志**：宿主把失败统一抛成 `DecisionError`，传输层按消息里的 HTTP 状态码归类
+  （401/402/409/422/429/502 等），日志带 provider_id 与异常摘要，端点地址脱敏成 `<endpoint>`。
+
+### Fixed
+- **宿主没有判断提供商时不再整轮作废**：`jev` 方式在「未配置判断提供商」时回落到秘书模型
+  （旧版是「没填网关地址 → 整条 Jev 路径不启用」，语义一致），`hybrid` 方式照旧放行给秘书模型。
+
+### 不变的东西
+- `llm` 决策方式完全不受影响；`jev` / `hybrid` 的判定语义、正向条件规则、读空气增强与图片处理都没动。
+- 概率口径与门控：`sample` / `threshold` 两种判定方式、三个概率阈值、「概率也管说多少」的字数缩放，
+  全部沿用原有实现。
+
+### 迁移
+- 把网关里登记的 Jev 入口原样搬到 WebUI「模型提供商 → 判断」（类型选 System One / Jev，填好地址与 Key），
+  再在插件的「Jev 决策」分组里选上它即可。
 ## 2.8.1 - 2026-12-08
 
 ### Fixed

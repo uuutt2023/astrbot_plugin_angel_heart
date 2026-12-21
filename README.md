@@ -41,7 +41,7 @@
 Jev 是托管的**决策模型**：输入一段对话和一组类型化问题，返回 choice / score / noul 三种结构化答案，不生成文本。所以 Jev 路径能给出「要不要接话」「是否被追问」「话题有没有价值」「回复策略」，但给不出话题、实体、事实这些自由文本（话题用最新一条消息近似）。
 
 - **只对输入 token 计费**，输出免费；单次调用通常 2–4 秒。
-- 两个网关请求体完全一致，切换只需改接口地址并换上对应网关的 Key：默认 `https://jevmodel.org`（控制台自助创建 `sk-` 开头的 Key，登录即送 10 万免费输入 token），也可换成 `https://api.typesafe.ai`。
+- **判定请求走 AstrBot 原生判断层**：Jev 的地址、Key、模型名在宿主的 WebUI「模型提供商 → 判断」里登记一次，插件只负责提交问题、读取答案，不再自己发 HTTP，也不再需要 Jev 决策网关。详见[走 AstrBot 原生判断提供商](#走-astrbot-原生判断提供商)。
 - **概率怎么用**：Jev 的 noul 答案就是「该接话」的概率。插件有两种口径，在**Jev 决策**分组里用「概率判定方式」下拉切换：
   - `sample`（默认）：按概率抽样接话，回复率随置信度**平滑**变化——0.3 的消息有 30% 机会接话，0.9 的有 90%，没有阈值处的跳变；
   - `threshold`：概率超过阈值才接话，行为可复现、便于复盘，但阈值附近是硬跳变（0.59 不接、0.61 就接）。
@@ -50,8 +50,9 @@ Jev 是托管的**决策模型**：输入一段对话和一组类型化问题，
 - **回复倾向可调**：Jev 对普通聊天的打分偏保守时，把「Jev 决策」分组里的「回复倾向」调成正数
   （比如 0.15），加在接话与话题价值两个概率上；调成负数则更谨慎。0 表示用模型原始判断。
   该偏置只作用在这两个主观判断上，「是否被追问」这种事实判断不受影响。
-- **请求统一走 Jev 决策网关**：Key、地址、模型、超时都在网关那边配，插件这边只填「网关代理地址」与「请求协议」两项，详见[走 Jev 决策网关](#走-jev-决策网关)。
-- **开关与参数在插件配置页的**Jev 决策**分组：`enabled` 总开关、`proxy_url`、`proxy_protocol`、`prompt`、`reply_mode`、`reply_bias` 与三个概率阈值。
+- **请求统一走宿主判断层**：Key、地址、模型、超时都在宿主的判断提供商那边配，插件这边只填「判断提供商」一项，详见[走 AstrBot 原生判断提供商](#走-astrbot-原生判断提供商)。
+- **开关与参数在插件配置页的**Jev 决策**分组：`enabled` 总开关、`decision_provider_id`、`prompt`、`reply_mode`、`reply_bias` 与三个概率阈值。
+- **需要 AstrBot ≥ 4.29.4**（宿主的判断层从这一版开始提供）。宿主更老时没有判断层，Jev 路径会明确提示并回落到秘书模型，`llm` 方式完全不受影响。
 - **读空气增强**：把当前发送者、消息指向、对话疲劳等判断信号显式写进交给 Jev 的上下文，避免它对着平铺的对话自己猜。
 - **图片处理**：「忽视图片判断」让图片不参与判定；「用图片理解模型转述」则先转述再交给 Jev。
 - Jev 判定为「不回复」或调用失败时，本轮降级为不接话，不影响群聊。
@@ -151,33 +152,57 @@ Jev 是托管的**决策模型**：输入一段对话和一组类型化问题，
 | [天使之魂](https://github.com/kawayiYokami/astrbot_plugin_angel_memory) | AI 记忆与认知 |
 | [天使的画笔](https://github.com/kawayiYokami/astrbot_plugin_angel_brush) | 说话出图、发图改图 |
 
-### 支持哪些网关
+### Jev 入口怎么填
 
-| 网关 | 接口地址 | 端点路径 | 接口协议 | Key |
-|---|---|---|---|---|
-| Jev 官方 | `https://jevmodel.org` | `/v1/systemone` | systemone | `sk-` 开头 |
-| TypeSafe | `https://api.typesafe.ai` | `/v1/systemone` | systemone | `sk-` 开头 |
-| JevTypeSafeAI（第三方代理） | `https://jevtypesafeai.com` | `/api/v1/decide` | systemone | `jv_live_` 开头 |
+判定请求统一走 AstrBot 的原生判断层：**WebUI「模型提供商 → 判断」**里新增一个判断提供商，
+类型选 `System One / Jev`（旧的「请求协议」开关搬到了宿主那边——宿主同时内置了
+`System One / Jev` 与 `OpenAI Decisions` 两种判断适配器，选哪个类型就等于选了哪种协议）。
 
-第三方代理的协议与官方一致，只是路径带 `/api` 前缀——把「端点路径」填成
-`/api/v1/decide` 即可。其余网关留空「端点路径」，插件会按「接口协议」自动拼。
+AstrBot 4.30.5 已经内置了几套现成模板，选模板、填上 Key 就能用：
 
-不确定配置对不对时，跑一下 `python scripts/probe_jev.py --base-url ... --api-key ...`，
-它会告诉你问题出在 Key、余额、路径、模型通道还是上游。
+| 模板 | 接口地址（`api_base`） | 模型 | Key |
+|---|---|---|---|
+| TypeSafe System One | `https://api.typesafe.ai/v1/systemone` | `jev-latest` | `sk-` 开头 |
+| OpenRouter System One | `https://openrouter.ai/api/v1/systemone` | `jev-latest` | `sk-or-` 开头 |
+| Vercel System One | `https://ai-gateway.vercel.sh/typesafe/v1/systemone` | `typesafe-ai/jev` | `sk-` 开头 |
+| Custom System One | 自己填完整地址 | 自己填 | 自己填 |
 
-### 走 Jev 决策网关
+「接口地址」填基础地址时宿主会自动补 `/systemone`；要精确指定端点就填以 `/systemone`
+结尾的地址，或填以 `/` 结尾的完整地址（按原样请求，不补后缀）。
 
-Jev 的 Key、地址、模型、超时统一由 [astrbot_plugin_jev_gateway](https://github.com/uuutt2023/astrbot_plugin_jev_gateway)
-管理。本插件的设置里只填两项——
+> 中转站（例如第三方代理 `https://jevtypesafeai.com/api/v1/decide`）没有预设，用
+> 「Custom System One」填完整地址、末尾带上 `/` 即可。
 
-- **网关代理地址**：如 `http://127.0.0.1:8770`
-- **请求协议**：固定三项下拉（SystemOne / OpenAI Decisions / Custom），
-  网关里同协议登记多个入口时按优先级和负载均衡挑
+### 走 AstrBot 原生判断提供商
+
+AstrBot 从 **v4.29.4** 起提供原生判断层（Decision Provider），并内置了 System One 适配器，
+可以直接对接 Jev。本插件通过 `context.decision` 调用你在 WebUI「模型提供商 → 判断」里
+配置好的那个提供商——插件不再自己发 HTTP，也不再依赖
+[astrbot_plugin_jev_gateway](https://github.com/uuutt2023/astrbot_plugin_jev_gateway)。
+
+本插件的「Jev 决策」分组里只填一项——
+
+- **判断提供商**：选第 1 步建好的那个判断提供商。AstrBot ≥ 4.30.5 时这是下拉框；
+  更早的版本里是文本框，手填判断提供商的 id。留空＝用宿主当前启用的判断提供商。
 - **Jev 提示词**：可自定义问 Jev 的话（大文本框）。留空＝用内置提示词；
   填了就替换主判定题的问法，其余判断不受影响
 
-协议翻译（SystemOne ⇄ OpenAI Decisions）、重试、30 秒去重缓存、余额追踪都在网关那边，
-本插件只管发问题、读答案。换网关时只改网关一处。
+协议翻译（SystemOne ⇄ OpenAI Decisions）、响应校验、余额追踪由宿主的 System One 适配器接管；
+插件只管把问题交出去、把答案读回来。
+
+#### 从 Jev 决策网关迁移过来
+
+上一版靠 Jev 决策网关：插件填「网关代理地址」与「请求协议」，Key、模型、超时都在网关那边配。
+现在这两项配置已移除，改成：
+
+1. 把网关里登记的 Jev 入口，原样搬到 WebUI「模型提供商 → 判断」里（类型选 System One / Jev，
+   填好地址与 Key）；
+2. 插件配置里选「[Jev 判断] → 判断提供商」＝刚建好的那个；
+3. 「秘书决策方式」「Jev 提示词」「概率判定方式」「回复倾向」与三个阈值这些语义配置
+   一项没变，原样保留。
+
+调用失败时的降级策略也没变：`jev` 方式本轮不接话，`hybrid` 方式回落到秘书模型；
+宿主里一个判断提供商都没有时，整条 Jev 路径按「未配置」处理并回落到秘书模型。
 
 ### 读空气增强
 
@@ -229,8 +254,6 @@ Jev 只吃文字，图片在它眼里就是一句「[图片]」。上下文里�
 任务只剩图片的条目整条去掉（图片被忽视时这类条目没有意义），账本一条不剩就不带进上下文。
 
 
-> **Docker 里**：容器内的 `127.0.0.1` 指的是容器自己。插件和网关不在同一个容器时，
-> 网关要绑 `0.0.0.0`，这里填容器名（如 `http://astrbot:8770`）。
 
 ## 快速开始
 
@@ -251,7 +274,9 @@ Jev 只吃文字，图片在它眼里就是一句「[图片]」。上下文里�
 
 ## 贡献
 
-想让秘书改用 Jev 决策模型，就把「秘书决策方式」切到 `jev` 或 `hybrid`，并在「Jev 决策」分组里填好网关代理地址；不填也能用，切回 `llm` 即可回到原来的行为。
+想让秘书改用 Jev 决策模型，就先在 WebUI「模型提供商 → 判断」里配好一个 System One / Jev 判断提供商，
+再把「秘书决策方式」切到 `jev` 或 `hybrid`，并在「Jev 决策」分组里选上那个判断提供商；
+不填也能用（用宿主当前启用的判断提供商），切回 `llm` 即可回到原来的行为。
 
 ## 贡献指南
 

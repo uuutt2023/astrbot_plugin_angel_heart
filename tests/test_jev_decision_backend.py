@@ -39,8 +39,7 @@ def make_config(backend: str = "llm", jev_enabled: bool = True, **jev_overrides)
 
     jev = {
         "enabled": jev_enabled,
-        "proxy_url": "http://127.0.0.1:8770",
-        "proxy_protocol": "systemone",
+        "decision_provider_id": "jev-main",
         # 夹具固定用阈值口径：阈值判定是确定的，抽样口径要另行测分布
         "reply_mode": "threshold",
         "reply_threshold": 0.6,
@@ -77,6 +76,31 @@ def ready_answers(reply=0.9, questioned=0.8, interesting=0.3, strategy="answer_q
         "is_interesting": {"type": "noul", "noul": interesting},
         "reply_strategy": {"type": "choice", "choice": strategy},
     }
+
+
+class FakeDecisionService:
+    """宿主判断层的替身：记录调用，按预设给答案或抛异常。"""
+
+    def __init__(self, answers=None, error=None):
+        self.answers = answers or {}
+        self.error = error
+        self.calls = []
+
+    async def ask(self, questions, state=None, *, provider_id=None):
+        self.calls.append(
+            {"questions": questions, "state": state, "provider_id": provider_id}
+        )
+        if self.error is not None:
+            raise self.error
+        return dict(self.answers)
+
+
+class FakeContext:
+    """带宿主判断层的 context 替身。"""
+
+    def __init__(self, decision=None):
+        if decision is not None:
+            self.decision = decision
 
 
 def _run_in_app(coro_factory, payload=None):
@@ -341,18 +365,20 @@ class TestJevDecider:
     """JevDecider.decide 的成功与失败路径。"""
 
     @pytest.mark.asyncio
-    async def test_missing_gateway_returns_error(self):
+    async def test_missing_decision_layer_returns_error(self):
+        """宿主没有判断层（AstrBot < 4.29.4）：按未配置处理，不抛异常。"""
         from astrbot_plugin_angel_heart.core.jev_decider import JevDecider
 
         result = await JevDecider().decide({}, [make_msg("A", "你好")])
         assert result["ok"] is False
-        assert "proxy_url" in result["error"]
+        assert result["unconfigured"] is True
+        assert "4.29.4" in result["error"]
 
     @pytest.mark.asyncio
     async def test_empty_dialogue_returns_error(self):
         from astrbot_plugin_angel_heart.core.jev_decider import JevDecider
 
-        result = await JevDecider().decide({"proxy_url": "http://127.0.0.1:8770"}, [])
+        result = await JevDecider(FakeContext(FakeDecisionService())).decide({}, [])
         assert result["ok"] is False
 
     @pytest.mark.asyncio
@@ -366,7 +392,7 @@ class TestJevDecider:
             "answers": ready_answers(),
         }
         result = await decider.decide(
-            {"proxy_url": "http://127.0.0.1:8770"}, [make_msg("A", "在吗")], alias="fairy"
+            {"decision_provider_id": "jev-main"}, [make_msg("A", "在吗")], alias="fairy"
         )
         assert result["ok"] is True
         assert result["probabilities"]["should_reply"] == 0.9
@@ -385,13 +411,13 @@ class TestJevDecider:
             "retryable": False,
             "error_message": "Invalid or disabled API key.",
         }
-        result = await decider.decide({"proxy_url": "http://127.0.0.1:8770"}, [make_msg("A", "在吗")])
+        result = await decider.decide({"decision_provider_id": "jev-main"}, [make_msg("A", "在吗")])
         assert result["ok"] is False
         assert "API Key" in result["error"]
 
     @pytest.mark.asyncio
-    async def test_retry_uses_new_key_after_server_error(self):
-        """服务端已回错误时换新幂等键重跑；压根没响应时沿用旧键。"""
+    async def test_retry_after_retryable_error(self):
+        """可重试的失败会在预算内重试；幂等键交给宿主，插件不再轮换。"""
         from astrbot_plugin_angel_heart.core.jev_decider import JevDecider
 
         decider = JevDecider()
@@ -406,12 +432,10 @@ class TestJevDecider:
             {"status": "ready", "answers": ready_answers()},
         ]
         result = await decider.decide(
-            {"proxy_url": "http://127.0.0.1:8770", "retries": 1}, [make_msg("A", "在吗")]
+            {"decision_provider_id": "jev-main", "retries": 1}, [make_msg("A", "在吗")]
         )
         assert result["ok"] is True
-        first_key = decider.client.evaluate.call_args_list[0][0][3]
-        second_key = decider.client.evaluate.call_args_list[1][0][3]
-        assert first_key != second_key
+        assert decider.client.evaluate.await_count == 2
 
     @pytest.mark.asyncio
     async def test_no_retry_when_not_retryable(self):
@@ -425,7 +449,7 @@ class TestJevDecider:
             "retryable": False,
         }
         result = await decider.decide(
-            {"proxy_url": "http://127.0.0.1:8770", "retries": 2}, [make_msg("A", "在吗")]
+            {"decision_provider_id": "jev-main", "retries": 2}, [make_msg("A", "在吗")]
         )
         assert result["ok"] is False
         assert decider.client.evaluate.await_count == 1
@@ -595,11 +619,10 @@ class TestConfigManagerBackend:
         assert make_config(backend="jev").decision_backend == "jev"
         assert make_config(backend="hybrid").decision_backend == "hybrid"
 
-    def test_jev_enabled_requires_gateway(self):
-        """Jev 可用性 = 总开关打开 且 填了网关代理地址。"""
+    def test_jev_enabled_follows_switch_only(self):
+        """Jev 可用性只看总开关：判断提供商由宿主提供，插件不再校验网关地址。"""
         assert make_config(jev_enabled=True).jev_decision_enabled is True
         assert make_config(jev_enabled=False).jev_decision_enabled is False
-        assert make_config(jev_enabled=True, proxy_url="").jev_decision_enabled is False
 
 
 class TestVisualConfigSelectable:
@@ -617,11 +640,19 @@ class TestVisualConfigSelectable:
         assert len(meta.get("subtitles", meta["options"])) == 3
 
     def test_schema_exposes_jev_group(self):
-        """客户端只留「调用网关」与「协议名」两项连接配置。"""
+        """连接配置只剩「判断提供商」一项：地址与协议名都归宿主的判断层。"""
         items = self._schema()["jev_decision"]["items"]
-        for key in ("enabled", "proxy_url", "proxy_protocol"):
+        for key in ("enabled", "decision_provider_id"):
             assert key in items
-        for gone in ("api_key", "base_url", "api_format", "endpoint_path", "model"):
+        for gone in (
+            "proxy_url",
+            "proxy_protocol",
+            "api_key",
+            "base_url",
+            "api_format",
+            "endpoint_path",
+            "model",
+        ):
             assert gone not in items
 
     def test_web_api_rejects_value_outside_options(self):
@@ -648,7 +679,7 @@ class TestVisualConfigSelectable:
         api._plugin = MagicMock()
 
         result = _run_in_app(
-            api.save_config, {"values": {"jev_decision": {"proxy_url": "http://127.0.0.1:8770"}}}
+            api.save_config, {"values": {"jev_decision": {"decision_provider_id": "jev-main"}}}
         )
         assert result["status"] == "ok"
 
@@ -1039,20 +1070,6 @@ class TestPerformanceOptimizations:
         assert view.alias == "小天使"  # 第二次读走缓存，结果一致
         assert cm.for_chat("chat:g:2").alias == "默认"
 
-    def test_transport_request_body_is_plain_json(self):
-        """请求体改成预序列化字节后，线上内容必须与 json= 完全一致。"""
-        import json as _json
-
-        from astrbot_plugin_angel_heart.core import jev_transport as T
-
-        payload = {"model": "jev-latest", "state": "状态", "questions": {"q": {"type": "noul"}}}
-        expected = _json.dumps(
-            payload, ensure_ascii=False, separators=(",", ":")
-        ).encode()
-        assert T.json.dumps(
-            payload, ensure_ascii=False, separators=(",", ":")
-        ).encode() == expected
-
 
 class TestCustomPrompt:
     """Jev 提示词可以自己改。"""
@@ -1205,8 +1222,7 @@ class TestReplyBias:
             raw = await decider.decide(
                 {
                     "enabled": True,
-                    "proxy_url": "http://127.0.0.1:8770",
-                    "proxy_protocol": "systemone",
+                    "decision_provider_id": "jev-main",
                     "reply_mode": "threshold",
                     "reply_threshold": 0.6,
                     "reply_bias": 0.2,

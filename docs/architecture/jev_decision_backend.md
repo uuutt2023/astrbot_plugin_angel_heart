@@ -2,7 +2,7 @@
 
 秘书判断「该不该接话」默认由轻量模型承担。本插件额外接了 [Jev 决策模型](https://jevmodel.org/zh/docs/)：它不生成文本，只回答类型化问题，因此可以作为秘书的决策后端，也可以作为调用大模型前的廉价门控。
 
-传输层与判读层的实现逻辑对齐 `astrbot_plugin_oven_multi` 的同名模块（两个插件各自独立分发，不跨插件 import）。
+传输层走 AstrBot 原生判断层（`context.decision`），判读层是纯逻辑、不依赖 astrbot。两个插件各自独立分发，不跨插件 import。
 
 ## 三种决策方式
 
@@ -14,7 +14,7 @@
 | `jev` | `Secretary.perform_analysis` → `Secretary._decide_by_jev` | 只用 Jev，不调用大模型 |
 | `hybrid` | `Secretary.perform_analysis` → `Secretary._jev_gate` → 秘书模型 | Jev 先门控，通过才调用秘书模型 |
 
-判定顺序：`decision_backend` 命中 `jev` / `hybrid` 且 `jev_decision.enabled` 为真且填了 API Key 时才走 Jev；否则一律回落到 `llm`。回落后行为与改造前完全一致。
+判定顺序：`decision_backend` 命中 `jev` / `hybrid` 且 `jev_decision.enabled` 为真时才走 Jev；否则一律回落到 `llm`。宿主里一个可用的判断提供商都没有时同样回落到 `llm`（与旧版「没填网关地址」的语义一致）。回落后行为与改造前完全一致。
 
 `hybrid` 的语义是「Jev 与秘书模型都同意才回复」：Jev 门控未通过时直接返回不回复，**不再调用秘书模型**（省 token）；门控通过后仍由秘书模型产出完整决策。门控自身失败（网络、上游故障）不阻断主流程，放行给秘书模型判断。
 
@@ -66,15 +66,25 @@ Jev 路径下秘书决策会带上 `confidence`（即 `should_reply` 的概率�
 
 ## 传输层
 
-`core/jev_transport.py` 对齐 Jev API 文档：
+`core/jev_transport.py` 现在只跟宿主的判断层打交道：`self.context.decision.ask(questions, state, provider_id=...)`。
+Jev 的地址、Key、模型名都在宿主的「模型提供商 → 判断」里登记，插件不持有连接信息，也不自己发 HTTP。
 
-- **端点**：`POST {base_url}/v1/systemone`，两个网关请求体一致，切换只需换 base URL 与 Bearer key。默认网关是 `https://jevmodel.org`；`https://api.typesafe.ai` 在部分区域会返回 451，按实际可达性选。
-- **本地预检**：问题数（≤8）、问题名（标识符，≤64 字符）、state 长度（≤100 万字符）、instructions（≤1800）、criteria 序列化长度（≤2000）、choice 选项数（2–20）、score 级数（2–10）。超限直接拦截，不白发一次请求。
-- **Idempotency-Key**：一次逻辑调用一把键（`angel-` + 32 位 hex，38 字符 ≤ 100）。同一次调用内的重试复用它，不会重复扣费；服务端已回过错误时换新键重跑，避免撞上「上一把键仍在处理中」的 409；压根没收到响应时沿用旧键，防止请求已被受理却重复计费。键按调用生成而非按内容派生——内容相同的两条消息曾共用一把键互相冲突。
-- **错误码映射**：`401` unauthorized、`402` insufficient_credits、`409` conflict、`422` invalid_request、`429` rate_limited、`502` upstream_error。`409` / `429` / `502` 按退避重试，其余不重试；错误体 `{"error":{"type","message"}}` 会被解析并原样透出。
-- **限流**：文档限每 key 每分钟 120 次，传输层本地先拦一道，省掉必然被 429 的往返。
-- **余额**：读取响应头 `X-Tokens-Remaining` 记录结算后余额。
-- **预算同源**：`budget_seconds()` 是传输层、判读层与调用方共用的口径，避免外层守卫先掐断内层请求、让调用方只看到「超时」而看不到真实原因。
+- **问题翻译**：判读层的 `noul` / `choice` 描述一一对应到宿主的 `DecisionBooleanQuestion` / `DecisionChoiceQuestion`。
+  宿主的 System One 适配器把它们还原成同一套 SystemOne 请求体（`state` + `questions`），
+  协议翻译、响应校验、余额追踪都在宿主那边。
+- **答案翻译**：宿主回来的 `DecisionBooleanAnswer.probability` 还原成判读层的 `{"noul": 概率}`，
+  `DecisionChoiceAnswer.choice` 还原成 `{"choice": 选项 key}`。判读层因此一行都不用改。
+- **失败归类**：宿主把各种失败统一抛成 `DecisionError`，传输层从消息特征归类：
+  带 HTTP 状态码的按状态码映射（`401` unauthorized、`402` insufficient_credits、`409` conflict、
+  `422` invalid_request、`429` rate_limited、`502` upstream_error……），`not configured` 归为未配置，
+  `timed out` 归为超时，其余归为调用失败。`409` / `429` / `5xx` / 超时按退避重试，其余不重试。
+  异常摘要里的端点地址会被抹成 `<endpoint>`，不写进日志。
+- **未配置**：宿主没有判断层（AstrBot < 4.29.4）或一个判断提供商都没登记时，传输层报「未配置」，
+  调用方据此回落到秘书模型——与旧版「没填网关地址」的语义一致。
+- **预算同源**：`budget_seconds()` 是传输层、判读层与调用方共用的口径，避免外层守卫先掐断内层请求、
+  让调用方只看到「超时」而看不到真实原因。宿主的判断适配器自己也带超时（默认 2 秒 / 总 5 秒），先到先算。
+- **重试留在插件侧**：宿主的 `DecisionService.ask` 默认不开重试，插件保留原来的退避重试
+  （可重试状态 + 单轮预算内）；幂等语义由宿主接管，插件不再自己轮换幂等键。
 
 ## 可视化配置
 
@@ -107,7 +117,7 @@ Jev 路径下秘书决策会带上 `confidence`（即 `should_reply` 的概率�
 
 ## 相关文件
 
-- `core/jev_transport.py`：Jev 决策端点客户端（预检 / 幂等键 / 错误码 / 限流 / 余额）
+- `core/jev_transport.py`：原生判断层客户端（问题/答案翻译 / 失败归类 / 单轮预算）
 - `core/jev_decider.py`：问题集、state 拼装、答案映射、预算内重试
 - `roles/secretary.py`：三条决策分支与回落
 - `core/config_manager.py`：`decision_backend` / `jev_decision`

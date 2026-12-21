@@ -142,11 +142,15 @@ class ConfigManager:
 
     @property
     def jev_decision_enabled(self) -> bool:
-        """Jev 决策是否可用：总开关打开且填了网关代理地址。"""
+        """Jev 决策是否可用：总开关打开即可。
+
+        判断提供商由宿主的「模型提供商 → 判断」提供：插件配置里选了
+        判断提供商就用它，留空则用宿主当前启用的那个。宿主一个判断
+        提供商都没有时，请求会在传输层报「未配置」，调用方据此回落到
+        秘书模型——与旧版「没填网关地址 → 整条 Jev 路径不启用」一致。
+        """
         cfg = self.jev_decision
-        return bool(cfg.get("enabled", False)) and bool(
-            str(cfg.get("proxy_url") or "").strip()
-        )
+        return bool(cfg.get("enabled", False))
 
     # ========== timing ==========
 

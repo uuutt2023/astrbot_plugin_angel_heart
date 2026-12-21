@@ -318,7 +318,7 @@
   "jev_decision": {
     "type": "object",
     "description": "[Jev 判断] Jev 决策模型设置",
-    "hint": "仅在「秘书决策方式」选 jev/hybrid 时生效。判定请求统一走 Jev 决策网关，这里只填代理地址和协议名。",
+    "hint": "仅在「秘书决策方式」选 jev/hybrid 时生效。判定请求走 AstrBot 原生判断层：先在 WebUI「模型提供商 → 判断」里登记好 Jev（System One）入口，再在这里选一个判断提供商；插件不再自己填 Jev 的地址和 Key，也不再需要 Jev 决策网关。",
     "items": {
       "enabled": {
         "type": "bool",
@@ -326,27 +326,12 @@
         "hint": "总开关，关闭时只走 LLM。",
         "default": false
       },
-      "proxy_url": {
+      "decision_provider_id": {
         "type": "string",
-        "description": "网关代理地址",
-        "hint": "Jev 决策网关的地址，如 http://127.0.0.1:8770。Key、模型、超时都在网关那边配。",
-        "default": ""
-      },
-      "proxy_protocol": {
-        "type": "string",
-        "description": "请求协议",
-        "hint": "网关里登记的协议类型。同一协议可以登记多个入口，网关会按优先级和负载均衡挑。",
-        "options": [
-          "systemone",
-          "decisions",
-          "custom"
-        ],
-        "labels": [
-          "SystemOne（官方 Jev / TypeSafe）",
-          "OpenAI Decisions",
-          "Custom（自定义协议）"
-        ],
-        "default": "systemone"
+        "description": "判断提供商",
+        "hint": "在 WebUI「模型提供商 → 判断」里配好 Jev（System One）提供商后，在这里选一个。插件通过宿主判断层发请求，地址、Key、模型名都由宿主保管。留空＝用宿主当前启用的判断提供商。AstrBot 4.30.5 以下版本这里是文本框，手填判断提供商的 id。",
+        "default": "",
+        "_special": "select_provider_decision"
       },
       "reply_bias": {
         "type": "float",

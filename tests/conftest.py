@@ -8,7 +8,9 @@
 import gc
 import sys
 import types
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Mapping
 from unittest.mock import MagicMock
 
 import pytest
@@ -162,6 +164,37 @@ class LLMResponse:
     pass
 
 
+@dataclass(frozen=True)
+class DecisionBooleanQuestion:
+    """宿主 4.29.4 起的判断题类型：字段名与 astrbot.api.provider 一致。"""
+
+    instructions: str
+    criteria: Mapping[str, str] | None = None
+
+
+@dataclass(frozen=True)
+class DecisionChoiceQuestion:
+    instructions: str
+    criteria: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class DecisionBooleanAnswer:
+    probability: float
+
+
+@dataclass(frozen=True)
+class DecisionChoiceAnswer:
+    choice: str
+    probability: float = 1.0
+    probabilities: Mapping[str, float] = field(default_factory=dict)
+    confidence: float = 1.0
+
+
+class DecisionError(RuntimeError):
+    """宿主判断层在提供商不可用/返回非法结果时抛出。"""
+
+
 class CommandFilter:
     pass
 
@@ -211,6 +244,11 @@ astrbot_api_star_module.register = _noop_decorator
 
 astrbot_api_provider_module.ProviderRequest = ProviderRequest
 astrbot_api_provider_module.LLMResponse = LLMResponse
+astrbot_api_provider_module.DecisionBooleanQuestion = DecisionBooleanQuestion
+astrbot_api_provider_module.DecisionChoiceQuestion = DecisionChoiceQuestion
+astrbot_api_provider_module.DecisionBooleanAnswer = DecisionBooleanAnswer
+astrbot_api_provider_module.DecisionChoiceAnswer = DecisionChoiceAnswer
+astrbot_api_provider_module.DecisionError = DecisionError
 
 astrbot_components_module.At = At
 astrbot_components_module.AtAll = AtAll

@@ -171,8 +171,7 @@ def make_config(**jev_overrides):
 
     jev = {
         "enabled": True,
-        "proxy_url": "http://127.0.0.1:8770",
-        "proxy_protocol": "systemone",
+        "decision_provider_id": "jev-main",
         "reply_mode": "threshold",
         "reply_threshold": 0.6,
         "questioned_threshold": 0.5,
@@ -385,8 +384,7 @@ class TestDecideStripsLedgerImages:
 
         jev = {
             "enabled": True,
-            "proxy_url": "http://127.0.0.1:8770",
-            "proxy_protocol": "systemone",
+            "decision_provider_id": "jev-main",
             "max_state_chars": 1200,
             "history_rounds": 4,
         }

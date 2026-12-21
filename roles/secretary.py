@@ -75,8 +75,10 @@ class Secretary:
         self.llm_analyzer = LLMAnalyzer(context, self.config_manager)
         # 秘书请求也记入同一条请求摘要队列，靠 source 与助理区分
         self.llm_analyzer.request_ring = getattr(angel_context, "request_ring", None)
-        # Jev 决策器：仅在决策方式为 jev / hybrid 时真正发起请求
-        self.jev_decider = JevDecider()
+        # Jev 决策器：仅在决策方式为 jev / hybrid 时真正发起请求。
+        # context 提供宿主的判断层（context.decision），Jev 的地址与 Key
+        # 都在宿主的「模型提供商 → 判断」里，插件不持有连接信息。
+        self.jev_decider = JevDecider(context)
 
     async def handle_message_by_state(self, event: AstrMessageEvent) -> SecretaryDecision:
         """
@@ -196,15 +198,19 @@ class Secretary:
             gate_confidence = 0.0
             if backend in ("jev", "hybrid") and jev_ready:
                 if backend == "jev":
-                    return await self._decide_by_jev(
+                    decision = await self._decide_by_jev(
                         recent_dialogue, db_history, chat_id, work_ledger_text
                     )
-                # hybrid：Jev 先做廉价门控，没通过就不必再花钱调秘书模型
-                gate, gate_confidence = await self._jev_gate(
-                    recent_dialogue, db_history, chat_id, work_ledger_text
-                )
-                if gate is not None:
-                    return gate
+                    if decision is not None:
+                        return decision
+                    # 没配置判断提供商：整条 Jev 路径不可用，回落秘书模型
+                else:
+                    # hybrid：Jev 先做廉价门控，没通过就不必再花钱调秘书模型
+                    gate, gate_confidence = await self._jev_gate(
+                        recent_dialogue, db_history, chat_id, work_ledger_text
+                    )
+                    if gate is not None:
+                        return gate
 
             # 调用分析器进行决策，传递结构化的上下文
             decision = await self.llm_analyzer.analyze_and_decide(
@@ -299,8 +305,12 @@ class Secretary:
         db_history: List[Dict],
         chat_id: str,
         work_ledger_text: str,
-    ) -> SecretaryDecision:
-        """只用 Jev 决策模型产出决策（不调用轻量秘书模型）。"""
+    ) -> SecretaryDecision | None:
+        """只用 Jev 决策模型产出决策（不调用轻量秘书模型）。
+
+        返回 None 表示整条 Jev 路径不可用（宿主没有判断提供商），
+        调用方据此回落到秘书模型。
+        """
         cfg = self.config_manager.jev_decision
         alias = self._alias_for(chat_id)
         recent, history, skip = await self._jev_prepare_messages(
@@ -316,6 +326,13 @@ class Secretary:
             work_ledger_text=work_ledger_text,
         )
         if not raw.get("ok"):
+            if raw.get("unconfigured"):
+                # 宿主没有可用的判断提供商：与旧版「没填网关地址」等价，
+                # 整条 Jev 路径不可用，回落秘书模型而不是直接不回复。
+                logger.warning(
+                    f"AngelHeart[{chat_id}]: {raw.get('error')}；本轮回落到秘书模型"
+                )
+                return None
             # Jev 不可用属于可预期的运行状况，只告警降级，不打异常栈
             logger.warning(f"AngelHeart[{chat_id}]: Jev 决策失败：{raw.get('error')}；本轮不回复")
             return SecretaryDecision(
@@ -408,7 +425,7 @@ class Secretary:
             return "AngelHeart"
 
     async def close(self) -> None:
-        """释放底层资源（当前只有 Jev 决策器的 HTTP 会话）。"""
+        """释放底层资源（当前只有 Jev 决策客户端；判断层由宿主管理）。"""
         try:
             await self.jev_decider.close()
         except Exception as e:  # noqa: BLE001
