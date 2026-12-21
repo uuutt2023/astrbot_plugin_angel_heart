@@ -236,7 +236,7 @@ class TestDecideAirSwitch:
         decider = JevDecider()
         captured = {}
 
-        async def fake_evaluate(cfg, state, questions, idem=None):
+        async def fake_evaluate(cfg, state, questions):
             captured["state"] = state
             return {
                 "status": "ready",
@@ -267,7 +267,7 @@ class TestDecideAirSwitch:
         decider = JevDecider()
         captured = {}
 
-        async def fake_evaluate(cfg, state, questions, idem=None):
+        async def fake_evaluate(cfg, state, questions):
             captured["state"] = state
             return {
                 "status": "ready",

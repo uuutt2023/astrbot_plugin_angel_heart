@@ -466,5 +466,24 @@
         "default": 800
       }
     }
+  },
+  "collab": {
+    "type": "object",
+    "description": "[协作] 四插件记忆/情感协作（ADR-0001）",
+    "hint": "开启后本插件在决策时读取权威记忆层与情感插件提供的上下文摘要，用于判断要不要接话。本插件不存储记忆与情感。",
+    "items": {
+      "enabled": {
+        "type": "bool",
+        "description": "启用协作模式",
+        "hint": "总开关，关闭后本插件不读取任何协作上下文，行为与协作开启前一致。",
+        "default": true
+      },
+      "decision_context": {
+        "type": "bool",
+        "description": "决策层使用记忆/情感摘要",
+        "hint": "只把摘要喂给接话判断，不改任何判定阈值。关闭后决策提示词与协作开启前完全一致。",
+        "default": true
+      }
+    }
   }
 }

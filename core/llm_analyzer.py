@@ -299,6 +299,7 @@ class LLMAnalyzer:
         recent_dialogue: List[Dict],
         work_ledger_text: str = "",
         chat_id: str = "",
+        decision_context: str = "",
     ) -> tuple[str, str]:
         """构建两条用户消息：插件规则与待分析的对话记录。
 
@@ -356,6 +357,18 @@ class LLMAnalyzer:
                 "请结合工作账本判断，不要让助理处理重复的问题。"
             )
 
+        # 决策上下文（记忆要点 / 情感状态）：只加输入，不改判定逻辑。
+        # 摘要为空时整段省略，提示词与协作开启前完全一致。
+        # 这里只放摘要不放记忆原文——原文由记忆层在请求阶段注入，
+        # 同一段记忆出现两次会挤占上下文，也会让模型误判成对话内容。
+        context_text = (decision_context or "").strip()
+        if context_text:
+            conversation_text = (
+                f"{conversation_text}\n\n{context_text}\n\n"
+                "以上是协作层提供的记忆要点与关系状态，仅供判断参考，"
+                "不需要在回复中提及。"
+            )
+
         # 分析请求要压过会话人格：模型会顺着人格聊天，不产出判决 JSON。
         conversation_text = (
             "<system reminder>\n"
@@ -375,6 +388,7 @@ class LLMAnalyzer:
         recent_dialogue: List[Dict],
         chat_id: str,
         work_ledger_text: str = "",
+        decision_context: str = "",
     ) -> SecretaryDecision:
         """
         分析对话历史，做出结构化的决策 (JSON)
@@ -407,6 +421,7 @@ class LLMAnalyzer:
             recent_dialogue,
             work_ledger_text=work_ledger_text,
             chat_id=chat_id,
+            decision_context=decision_context,
         )
 
         # 2. 增强检查：如果生成的提示词为空，则记录警告日志并返回一个明确的决策

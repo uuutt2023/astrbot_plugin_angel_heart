@@ -152,6 +152,24 @@ class ConfigManager:
         cfg = self.jev_decision
         return bool(cfg.get("enabled", False))
 
+    # ========== collab（ADR-0001 四插件记忆/情感协作）===========
+
+    @property
+    def collab(self) -> dict:
+        """协作配置段（ADR-0001）。"""
+        grp = self._config.get("collab")
+        return grp if isinstance(grp, dict) else {}
+
+    @property
+    def collab_enabled(self) -> bool:
+        """是否参与四插件记忆/情感协作（只读消费，不拥有数据）。"""
+        return self._get_grouped("collab", "enabled", True)
+
+    @property
+    def collab_decision_context(self) -> bool:
+        """决策层是否使用记忆/情感摘要。"""
+        return self._get_grouped("collab", "decision_context", True)
+
     # ========== timing ==========
 
     @property

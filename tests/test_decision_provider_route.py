@@ -249,14 +249,20 @@ class TestNoGatewayLeft:
     )
 
     def test_no_gateway_fields_anywhere(self):
-        """网关地址、协议名与网关插件的引用，插件里一份都不该剩。"""
+        """网关地址、协议名与网关插件的引用，插件里一份都不该剩。
+
+        扫描范围是插件运行时代码。tests/ 与 verification/ 是开发工具：
+        前者是本测试本身，后者是「网关残留检查」脚本——它必须写得出被禁的
+        关键字才能检查，自指不算残留。运行时侧的严格扫描由
+        verification/check_decision_drift.py 对 core/ roles/ collab/ 再做一遍。
+        """
         forbidden = re.compile(
             r"proxy_url|proxy_protocol|"
             r"(?:import|from)\s+astrbot_plugin_jev_gateway",
             re.I,
         )
         for path in PLUGIN_ROOT.rglob("*.py"):
-            if "tests" in path.parts:
+            if "tests" in path.parts or "verification" in path.parts:
                 continue
             text = path.read_text(encoding="utf-8")
             assert not forbidden.search(text), f"{path.name} 里还有网关痕迹"
