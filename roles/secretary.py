@@ -6,12 +6,51 @@ AngelHeart 插件 - 秘书角色 (Secretary)
 import asyncio
 from typing import Dict, List
 
+from ..core.jev_decider import (
+    REPLY_MODE_SAMPLE,
+    JevDecider,
+    build_decision,
+    decide_should_reply,
+)
+from ..core.jev_images import (
+    MODE_CAPTION,
+    MODE_IGNORE,
+    describe_mode,
+    prepare_messages_for_jev,
+    resolve_image_mode,
+    split_by_mode,
+)
 from ..core.llm_analyzer import LLMAnalyzer
 from ..models.analysis_result import SecretaryDecision
 from ..core.angel_heart_status import AngelHeartStatus
 from astrbot.api.event import AstrMessageEvent
 
 from astrbot.api import logger
+
+
+def _round_prob(value):
+    """单个概率取 3 位小数；缺失值原样返回（不炸）。"""
+    try:
+        return round(float(value), 3)
+    except (TypeError, ValueError):
+        return value
+
+
+def _round_probs(probabilities) -> dict:
+    """日志里的概率保留 3 位小数。
+
+    上游给的是模型原始浮点（例如 0.11508464306322369），尾巴全是浮点噪声，
+    概率的有效精度只有 2~3 位小数；日志按原样打印既难读也会误导。
+    """
+    if not isinstance(probabilities, dict):
+        return {}
+    out = {}
+    for key, value in probabilities.items():
+        try:
+            out[key] = round(float(value), 3)
+        except (TypeError, ValueError):
+            out[key] = value
+    return out
 
 
 class Secretary:
@@ -32,12 +71,14 @@ class Secretary:
         self.context = context
         self.angel_context = angel_context
         # -- 核心组件 --
-        # 初始化 LLMAnalyzer
-        analyzer_model_name = self.config_manager.analyzer_model
-        # 传递 context 对象，让 LLMAnalyzer 在需要时动态获取 provider
-        self.llm_analyzer = LLMAnalyzer(
-            analyzer_model_name, context, self.config_manager
-        )
+        # 初始化 LLMAnalyzer：模型名由配置管理器统一提供，不在此处抄写
+        self.llm_analyzer = LLMAnalyzer(context, self.config_manager)
+        # 秘书请求也记入同一条请求摘要队列，靠 source 与助理区分
+        self.llm_analyzer.request_ring = getattr(angel_context, "request_ring", None)
+        # Jev 决策器：仅在决策方式为 jev / hybrid 时真正发起请求。
+        # context 提供宿主的判断层（context.decision），Jev 的地址与 Key
+        # 都在宿主的「模型提供商 → 判断」里，插件不持有连接信息。
+        self.jev_decider = JevDecider(context)
 
     async def handle_message_by_state(self, event: AstrMessageEvent) -> SecretaryDecision:
         """
@@ -95,15 +136,21 @@ class Secretary:
         except Exception as e:
             logger.warning(f"AngelHeart[{chat_id}]: 固化决策上下文失败: {e}")
 
+        # 点名/唤醒在防抖放行时已把 must_reply 置为 True：这一轮必须回复，
+        # 秘书分析无权改变门闩结果，不必再请求一次分析模型。
+        if must_reply:
+            logger.debug(
+                f"AngelHeart[{chat_id}]: must_reply 已定，跳过秘书分析。"
+            )
+            return SecretaryDecision(
+                should_reply=True,
+                reply_strategy="必须回应",
+                topic="未知",
+            )
+
         decision = await self.perform_analysis(
             recent_dialogue, historical_context, chat_id, event=event
         )
-
-        # 点名巡检 / 助理防抖放行后必须回复；是否有理由不再影响门闩结果。
-        if must_reply:
-            decision.should_reply = True
-            if not decision.reply_strategy or decision.reply_strategy == "继续观察":
-                decision.reply_strategy = "必须回应"
 
         return decision
 
@@ -116,7 +163,12 @@ class Secretary:
     ) -> SecretaryDecision:
         """
         秘书职责：分析缓存内容并做出决策。
-        此函数只负责调用LLM分析器，不再关心缓存和历史记录的剪枝。
+        此函数只负责调用分析器，不再关心缓存和历史记录的剪枝。
+
+        决策方式由「秘书决策方式」决定：
+        - llm：轻量秘书模型产出完整决策（默认，行为不变）。
+        - jev：只用 Jev 决策模型，按类型化答案装配决策。
+        - hybrid：先用 Jev 做廉价门控，通过后才调用秘书模型产出策略。
 
         Args:
             recent_dialogue (List[Dict]): 剪枝后的新消息列表。
@@ -141,6 +193,25 @@ class Secretary:
             except Exception:
                 work_ledger_text = ""
 
+            backend = self.config_manager.decision_backend
+            jev_ready = self.config_manager.jev_decision_enabled
+            gate_confidence = 0.0
+            if backend in ("jev", "hybrid") and jev_ready:
+                if backend == "jev":
+                    decision = await self._decide_by_jev(
+                        recent_dialogue, db_history, chat_id, work_ledger_text
+                    )
+                    if decision is not None:
+                        return decision
+                    # 没配置判断提供商：整条 Jev 路径不可用，回落秘书模型
+                else:
+                    # hybrid：Jev 先做廉价门控，没通过就不必再花钱调秘书模型
+                    gate, gate_confidence = await self._jev_gate(
+                        recent_dialogue, db_history, chat_id, work_ledger_text
+                    )
+                    if gate is not None:
+                        return gate
+
             # 调用分析器进行决策，传递结构化的上下文
             decision = await self.llm_analyzer.analyze_and_decide(
                 historical_context=db_history,
@@ -149,12 +220,216 @@ class Secretary:
                 work_ledger_text=work_ledger_text,
             )
 
+            # hybrid 模式：最终决策由秘书模型给出，但「该不该开口」的把握来自 Jev，
+            # 把这个把握带上，字数提醒才能按置信度缩放。
+            if gate_confidence and decision.confidence <= 0:
+                decision.confidence = gate_confidence
+
             return decision
 
         except asyncio.TimeoutError as e:
             return self._handle_analysis_error(e, "秘书处理过程(超时)", chat_id)
         except Exception as e:
             return self._handle_analysis_error(e, "秘书处理过程", chat_id)
+
+    async def _jev_prepare_messages(
+        self,
+        chat_id: str,
+        recent_dialogue: List[Dict],
+        db_history: List[Dict],
+    ) -> tuple:
+        """按图片模式预处理交给 Jev 的消息。
+
+        Returns:
+            tuple: (当前消息, 历史消息, 是否跳过判定)。
+        """
+        cfg = self.config_manager.jev_decision
+        mode = resolve_image_mode(cfg)
+        if mode == MODE_IGNORE:
+            recent, skip = split_by_mode(recent_dialogue, mode)
+            history, _ = split_by_mode(db_history, mode)
+            if skip:
+                logger.info(
+                    f"AngelHeart[{chat_id}]: 当前消息只有图片，已按配置忽视图片判断"
+                )
+            return (
+                await prepare_messages_for_jev(recent, mode),
+                await prepare_messages_for_jev(history, mode),
+                skip,
+            )
+
+        if mode == MODE_CAPTION:
+            captioner = self._jev_captioner(chat_id)
+            logger.info(
+                f"AngelHeart[{chat_id}]: 图片处理模式={describe_mode(mode)}"
+            )
+            return (
+                await prepare_messages_for_jev(recent_dialogue, mode, captioner),
+                await prepare_messages_for_jev(db_history, mode, captioner),
+                False,
+            )
+
+        return list(recent_dialogue or []), list(db_history or []), False
+
+    def _jev_captioner(self, chat_id: str):
+        """构造图片转述回调：优先用账本已有转述，否则调插件配置的图片理解模型。"""
+
+        async def captioner(msg: Dict) -> str:
+            ledger = getattr(self.angel_context, "conversation_ledger", None)
+            if ledger is None:
+                return ""
+            provider_id = str(
+                getattr(self.config_manager, "image_caption_provider_id", "") or ""
+            ).strip()
+            return await ledger.caption_message_images(
+                chat_id, msg, provider_id, self.context
+            )
+
+        return captioner
+
+    def _image_only_decision(self, chat_id: str) -> SecretaryDecision:
+        """纯图片消息且已配置忽视：直接判定不回复。"""
+        logger.info(f"AngelHeart[{chat_id}]: 纯图片消息，本轮不回复")
+        return SecretaryDecision(
+            should_reply=False,
+            reply_strategy="图片消息（已忽视）",
+            topic="未知",
+            entities=[],
+            facts=[],
+            keywords=[],
+        )
+
+    async def _decide_by_jev(
+        self,
+        recent_dialogue: List[Dict],
+        db_history: List[Dict],
+        chat_id: str,
+        work_ledger_text: str,
+    ) -> SecretaryDecision | None:
+        """只用 Jev 决策模型产出决策（不调用轻量秘书模型）。
+
+        返回 None 表示整条 Jev 路径不可用（宿主没有判断提供商），
+        调用方据此回落到秘书模型。
+        """
+        cfg = self.config_manager.jev_decision
+        alias = self._alias_for(chat_id)
+        recent, history, skip = await self._jev_prepare_messages(
+            chat_id, recent_dialogue, db_history
+        )
+        if skip:
+            return self._image_only_decision(chat_id)
+        raw = await self.jev_decider.decide(
+            cfg,
+            recent,
+            historical_context=history,
+            alias=alias,
+            work_ledger_text=work_ledger_text,
+        )
+        if not raw.get("ok"):
+            if raw.get("unconfigured"):
+                # 宿主没有可用的判断提供商：与旧版「没填网关地址」等价，
+                # 整条 Jev 路径不可用，回落秘书模型而不是直接不回复。
+                logger.warning(
+                    f"AngelHeart[{chat_id}]: {raw.get('error')}；本轮回落到秘书模型"
+                )
+                return None
+            # Jev 不可用属于可预期的运行状况，只告警降级，不打异常栈
+            logger.warning(f"AngelHeart[{chat_id}]: Jev 决策失败：{raw.get('error')}；本轮不回复")
+            return SecretaryDecision(
+                should_reply=False, reply_strategy="Jev 决策失败", topic="未知",
+                entities=[], facts=[], keywords=[]
+            )
+
+        cm = self.config_manager.for_chat(chat_id) if chat_id else self.config_manager
+        decision = build_decision(
+            raw,
+            recent_dialogue,
+            cfg,
+            reply_even_not_questioned=bool(cm.reply_even_not_questioned),
+        )
+        logger.info(
+            f"AngelHeart[{chat_id}]: Jev 决策完成 | 回复={decision.should_reply} "
+            f"策略={decision.reply_strategy} 概率={_round_probs(raw.get('probabilities'))}"
+        )
+        return decision
+
+    async def _jev_gate(
+        self,
+        recent_dialogue: List[Dict],
+        db_history: List[Dict],
+        chat_id: str,
+        work_ledger_text: str,
+    ) -> tuple[SecretaryDecision | None, float]:
+        """hybrid 模式的廉价门控：Jev 认为没戏就不必再调秘书模型。
+
+        Returns:
+            tuple: (决策, 门控概率)。决策为 None 表示放行（继续走秘书模型）；
+            门控概率用于让后续的发言程度跟着 Jev 的把握走。
+        """
+        cfg = self.config_manager.jev_decision
+        recent, history, skip = await self._jev_prepare_messages(
+            chat_id, recent_dialogue, db_history
+        )
+        if skip:
+            return self._image_only_decision(chat_id), 0.0
+        raw = await self.jev_decider.decide(
+            cfg,
+            recent,
+            historical_context=history,
+            alias=self._alias_for(chat_id),
+            work_ledger_text=work_ledger_text,
+        )
+        if not raw.get("ok"):
+            # 门控本身失败不阻断主流程：放行给秘书模型判断
+            logger.warning(
+                f"AngelHeart[{chat_id}]: Jev 门控失败，放行给秘书模型：{raw.get('error')}"
+            )
+            return None, 0.0
+
+        probabilities = raw.get("probabilities") or {}
+        p_reply = probabilities.get("should_reply")
+        threshold = _float(cfg.get("reply_threshold"), 0.6)
+        mode = str(cfg.get("reply_mode") or REPLY_MODE_SAMPLE).strip() or REPLY_MODE_SAMPLE
+        passed, draw = decide_should_reply(p_reply, threshold, mode)
+        confidence = float(p_reply) if p_reply is not None else 0.0
+        if passed:
+            logger.debug(
+                f"AngelHeart[{chat_id}]: Jev 门控放行（概率 {_round_prob(p_reply)}"
+                f"，抽样 {round(draw, 4)}）"
+            )
+            return None, confidence
+
+        logger.info(
+            f"AngelHeart[{chat_id}]: Jev 门控未通过（概率 {_round_prob(p_reply)}，"
+            f"方式 {mode}），本轮不回复"
+        )
+        return (
+            SecretaryDecision(
+                should_reply=False,
+                reply_strategy="继续观察",
+                topic="未知",
+                entities=[],
+                facts=[],
+                keywords=[],
+                confidence=confidence,
+            ),
+            0.0,
+        )
+
+    def _alias_for(self, chat_id: str) -> str:
+        """取当前会话生效的昵称（按群模板覆盖，未绑定回退全局）。"""
+        try:
+            cm = self.config_manager.for_chat(chat_id) if chat_id else self.config_manager
+            return str(cm.alias or "AngelHeart")
+        except Exception:  # noqa: BLE001
+            return "AngelHeart"
+
+    async def close(self) -> None:
+        """释放底层资源（当前只有 Jev 决策客户端；判断层由宿主管理）。"""
+        try:
+            await self.jev_decider.close()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"AngelHeart: 关闭 Jev 决策器失败：{e}")
 
     @property
     def config_manager(self):
@@ -184,3 +459,11 @@ class Secretary:
             should_reply=False, reply_strategy=f"{context}失败", topic="未知",
             entities=[], facts=[], keywords=[]
         )
+
+
+def _float(value, default: float) -> float:
+    """宽松取浮点数，异常回退默认值。"""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default

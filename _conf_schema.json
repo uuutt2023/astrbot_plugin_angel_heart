@@ -2,9 +2,25 @@
   "analyzer_model": {
     "type": "string",
     "description": "[核心模型] 秘书模型",
-    "hint": "用于分析对话、决定是否回复的快速、低成本模型提供商。",
+    "hint": "用于分析对话、决定是否回复的快速、低成本模型提供商。决策方式选 jev / hybrid 且 Jev 已启用时，Jev 负责门控判断，本项仅用于产出策略。",
     "_special": "select_provider",
     "default": ""
+  },
+  "decision_backend": {
+    "type": "string",
+    "description": "秘书决策方式",
+    "hint": "llm＝调用秘书模型判断（默认）；jev＝只用 Jev 决策模型；hybrid＝Jev 先判，把握不足再回落秘书模型。",
+    "options": [
+      "llm",
+      "jev",
+      "hybrid"
+    ],
+    "labels": [
+      "LLM 判断（默认）",
+      "Jev 决策模型",
+      "Jev 优先 + LLM 兜底"
+    ],
+    "default": "llm"
   },
   "image_caption_provider_id": {
     "type": "string",
@@ -19,7 +35,6 @@
     "hint": "默认开启。如果是带思维链的模型，请不要关闭。关闭后会要求模型先输出分析过程，再输出 JSON。",
     "default": true
   },
-
   "timing": {
     "type": "object",
     "description": "[回复节奏] 前台巡检与助理休息设置",
@@ -28,36 +43,35 @@
       "waiting_time": {
         "type": "float",
         "description": "助理调用后休息时间（秒）",
-        "hint": "助理被调用后，普通群聊消息不会启动巡检；被点名时可以触发一次加速检查。默认值：30。",
+        "hint": "助理刚被调用后，普通群聊消息不再启动巡检；被点名时可触发一次加速检查。",
         "default": 30.0
       },
       "assistant_debounce_time": {
         "type": "float",
         "description": "点名等待时间（秒）",
-        "hint": "有人 @ 助理或叫到助理时，前台会先整理这段时间内的补充消息，再交给秘书根据最后一条消息判断。默认值：1。",
+        "hint": "点名时先等这段时间收集补充消息，再交给秘书判断。",
         "default": 1.0
       },
       "secretary_debounce_time": {
         "type": "float",
-        "description": "前台巡检最长等待时间（秒）",
-        "hint": "助理已经参与群聊时，前台启动巡检后最多等待这段时间就会检查助理忙闲、休息和能量，再决定是否交给秘书判断。默认值：30。",
+        "description": "巡检最长等待时间（秒）",
+        "hint": "巡检最多等这么久，之后检查忙闲、休息与能量再决定是否交给秘书。",
         "default": 30.0
       },
       "accelerate_debounce_time": {
         "type": "float",
         "description": "连续点名加速等待时间（秒）",
-        "hint": "前台正在等待消息补充时又有人叫到助理，会把本轮等待缩短到这里设定的时长，再交给秘书判断。默认值：1。",
+        "hint": "等待期间又被点名，就把本轮等待缩短到这里。",
         "default": 1.0
       },
       "observation_timeout": {
         "type": "int",
         "description": "在场保持时间（秒）",
-        "hint": "助理被叫到后，最多保持参与群聊这么久；超过后，收到下一条消息时会回到不主动参与的状态。默认值：60。",
+        "hint": "被叫到后最多参与群聊这么久，之后不再主动参与。",
         "default": 60
       }
     }
   },
-
   "energy": {
     "type": "object",
     "description": "[能量设置] 群聊能量与回复消耗",
@@ -66,42 +80,41 @@
       "initial_energy": {
         "type": "float",
         "description": "初始能量",
-        "hint": "每个群首次创建能量状态时使用的能量值。默认值：100。",
+        "hint": "每个群首次创建能量状态时使用的能量值。",
         "default": 100.0
       },
       "max_energy": {
         "type": "float",
         "description": "能量上限",
-        "hint": "能量恢复时不会超过这个值。默认值：100。",
+        "hint": "能量恢复时不会超过这个值。",
         "default": 100.0
       },
       "min_energy": {
         "type": "float",
         "description": "能量下限",
-        "hint": "回复扣能时不会低于这个值。默认值：-100。",
+        "hint": "回复扣能时不会低于这个值。",
         "default": -100.0
       },
       "recovery_per_second": {
         "type": "float",
         "description": "每秒恢复能量",
-        "hint": "普通巡检结束前按经过的时间恢复一次能量。默认值：每秒恢复 0.6。",
+        "hint": "普通巡检结束前按经过的时间恢复一次能量。",
         "default": 0.6
       },
       "base_reply_cost": {
         "type": "float",
         "description": "每次回复基础消耗",
-        "hint": "每次实际形成回复内容时固定扣除的能量。默认值：14。",
+        "hint": "每次实际形成回复内容时固定扣除的能量。",
         "default": 14.0
       },
       "reply_cost_per_character": {
         "type": "float",
         "description": "每字符回复消耗",
-        "hint": "按最终消息链中的有效字符数额外扣除能量。默认值：每字符 0.12。",
+        "hint": "按最终消息链中的有效字符数额外扣除能量。",
         "default": 0.12
       }
     }
   },
-
   "reply_length": {
     "type": "object",
     "description": "[回复长度] 常规与焦点字数提醒",
@@ -110,24 +123,23 @@
       "focus_instructions": {
         "type": "string",
         "description": "焦点指令（空格分隔）",
-        "hint": "本批群聊消息命中任一短语后，本次回复改用焦点字数提醒。默认值：分析 总结 好好想想 为什么 到底。",
+        "hint": "本批群聊消息命中任一短语后，本次回复改用焦点字数提醒。",
         "default": "分析 总结 好好想想 为什么 到底"
       },
       "normal_reply_max_chars": {
         "type": "int",
         "description": "常规回复字数",
-        "hint": "未命中焦点指令时注入的回复上限。默认值：20。",
+        "hint": "未命中焦点指令时注入的回复上限。",
         "default": 20
       },
       "focus_reply_max_chars": {
         "type": "int",
         "description": "焦点回复字数",
-        "hint": "命中焦点指令时注入的回复上限，不能小于常规回复字数。默认值：200。",
+        "hint": "命中焦点指令时注入的回复上限，不能小于常规回复字数。",
         "default": 200
       }
     }
   },
-
   "leave_reply": {
     "type": "object",
     "description": "[离场应答] 复读或多人热聊时回复一次",
@@ -175,15 +187,20 @@
         "hint": "参与人数达到这个数量，才会判定多人正在热聊。",
         "default": 5
       },
+      "leave_lone_reply": {
+        "type": "bool",
+        "description": "冷场关怀",
+        "hint": "如果一个人连续说话但是没人理他，让我理理他。",
+        "default": false
+      },
       "familiarity_cooldown_duration": {
         "type": "int",
         "description": "两次离场应答的最短间隔（秒）",
-        "hint": "因复读或热聊回复一次后，这段时间内不会再触发下一次离场应答。",
+        "hint": "因复读、热聊或冷场关怀回复一次后，这段时间内不会再触发下一次离场应答。",
         "default": 1800
       }
     }
   },
-
   "wake_interaction": {
     "type": "object",
     "description": "[点名与交互] 点名词与静默控制",
@@ -192,66 +209,78 @@
       "enter_on_mention_only": {
         "type": "bool",
         "description": "仅点名入场",
-        "hint": "启用后，离场时只有点名消息（@或昵称）能入场；关闭后任何消息都会入场处理。",
+        "hint": "离场时只有点名消息能入场；关闭后任何消息都入场。",
         "default": true
       },
       "force_reply_when_summoned": {
         "type": "bool",
         "description": "被点名时必须回应",
-        "hint": "启用后，只要消息命中人格名称或助理昵称，助理都会直接回复。",
+        "hint": "启用后，只要消息命中人格名称或助理昵称，助理都会直接回复。昵称点名仍受昵称唤醒冷却限制。",
         "default": true
       },
       "reply_even_not_questioned": {
         "type": "bool",
-        "description": "非提问和感兴趣也回应",
-        "hint": "关闭时，只有群友有求于助理或话题让助理感兴趣才会回复。开启时，即使只是打招呼或闲聊也会回应。",
+        "description": "非提问也回复",
+        "hint": "开启后打招呼、闲聊也会回应。",
         "default": true
       },
       "block_unapproved_wake_non_command": {
         "type": "bool",
-        "description": "拦截未批准的非命令点名",
-        "hint": "启用后，命中上游点名但未通过天使之心批准的非命令消息将被直接拦截。",
+        "description": "拦截未批准的点名",
+        "hint": "拦截命中上游点名但未获批准的非命令消息。",
         "default": false
       },
       "alias": {
         "type": "string",
-        "description": "助理昵称",
-        "hint": "用于点名匹配。多个昵称请用 '|' 分隔。",
+        "description": "点名昵称",
+        "hint": "用于点名匹配，多个用 '|' 分隔。",
         "default": "AI|助手"
+      },
+      "ignored_sender_ids": {
+        "type": "list",
+        "description": "忽略的群聊发送者 ID",
+        "hint": "仅群聊生效。填写发送者 ID 字符串列表；上游命令旁路后拦截这些发送者的消息，不写入新历史、不进入秘书或防抖，也不影响已有待处理请求；已有历史保留。默认空列表不忽略任何人。",
+        "items": { "type": "string" },
+        "default": []
+      },
+      "alias_wake_cooldown_seconds": {
+        "type": "float",
+        "description": "昵称唤醒冷却（秒）",
+        "hint": "仅群聊昵称点名生效。首次昵称唤醒放行后，按完整会话来源独立冷却；期间再次命中昵称按普通消息调度，不延长冷却。直接 @ 或引用回复机器人、命令和私聊不受影响。设为 0 表示不限制。",
+        "default": 1
       },
       "slap_words": {
         "type": "string",
         "description": "掌嘴词",
-        "hint": "当消息中包含这些词时，插件将进入静默状态。多个词请用 '|' 分隔。",
+        "hint": "消息命中则进入静默，多个用 '|' 分隔。",
         "default": "闭嘴"
       },
       "speak_words": {
         "type": "string",
         "description": "张嘴词",
-        "hint": "当消息中包含这些词时，插件将解除闭嘴状态。多个词请用 '|' 分隔。",
+        "hint": "消息命中则解除静默，多个用 '|' 分隔。",
         "default": "张嘴"
       },
       "silence_duration": {
         "type": "int",
-        "description": "闭嘴时长（秒）",
-        "hint": "触发掌嘴后，插件保持静默的时间。",
+        "description": "静默时长（秒）",
+        "hint": "触发掌嘴后保持静默的时间。",
         "default": 600
       },
       "poke_on_reply_enabled": {
         "type": "bool",
-        "description": "回复时戳触发者",
-        "hint": "仅群聊生效。决定回复时戳一下触发那条消息的人，仅 aiocqhttp 平台支持真戳，其他平台自动跳过。",
+        "description": "回复时戳一下",
+        "hint": "决定回复时戳触发消息的人，仅 aiocqhttp 支持真戳。",
         "default": true
       },
       "poke_on_reply_cooldown": {
         "type": "int",
-        "description": "戳触发者冷却（秒）",
-        "hint": "同一群内两次戳触发者的最短间隔，避免连续回复时刷屏。",
+        "description": "戳人冷却（秒）",
+        "hint": "同一群两次戳的最短间隔。",
         "default": 60
       }
     }
   },
-
   "access_control": {
     "type": "object",
     "description": "[权限与过滤] 白名单与上下文接管",
@@ -267,7 +296,9 @@
         "type": "list",
         "description": "群聊ID白名单",
         "hint": "请直接填写需要启用白名单的群聊或好友的QQ号列表。",
-        "items": { "type": "string" },
+        "items": {
+          "type": "string"
+        },
         "default": []
       },
       "group_chat_enhancement": {
@@ -284,7 +315,102 @@
       }
     }
   },
-
+  "jev_decision": {
+    "type": "object",
+    "description": "[Jev 判断] Jev 决策模型设置",
+    "hint": "仅在「秘书决策方式」选 jev/hybrid 时生效。判定请求走 AstrBot 原生判断层：先在 WebUI「模型提供商 → 判断」里登记好 Jev（System One）入口，再在这里选一个判断提供商；插件不再自己填 Jev 的地址和 Key，也不再需要 Jev 决策网关。",
+    "items": {
+      "enabled": {
+        "type": "bool",
+        "description": "启用 Jev 判断",
+        "hint": "总开关，关闭时只走 LLM。",
+        "default": false
+      },
+      "decision_provider_id": {
+        "type": "string",
+        "description": "判断提供商",
+        "hint": "在 WebUI「模型提供商 → 判断」里配好 Jev（System One）提供商后，在这里选一个。插件通过宿主判断层发请求，地址、Key、模型名都由宿主保管。留空＝用宿主当前启用的判断提供商。AstrBot 4.30.5 以下版本这里是文本框，手填判断提供商的 id。",
+        "default": "",
+        "_special": "select_provider_decision"
+      },
+      "reply_bias": {
+        "type": "float",
+        "description": "回复倾向",
+        "hint": "加在 Jev 给出的接话概率上：正数＝更爱接话，负数＝更谨慎。0 ＝用模型原始判断。",
+        "default": 0.0
+      },
+      "reply_mode": {
+        "type": "string",
+        "description": "概率判定方式",
+        "hint": "sample＝按概率平滑接话（默认）；threshold＝超过阈值才接话。",
+        "options": [
+          "sample",
+          "threshold"
+        ],
+        "labels": [
+          "按概率抽样（平滑）",
+          "按阈值（可复现）"
+        ],
+        "default": "sample"
+      },
+      "reply_threshold": {
+        "type": "float",
+        "description": "接话阈值",
+        "hint": "threshold 模式下：接话概率达到该值才接。",
+        "default": 0.6
+      },
+      "questioned_threshold": {
+        "type": "float",
+        "description": "被追问阈值",
+        "hint": "「被追问」的概率达到该值才算被追问。",
+        "default": 0.5
+      },
+      "interesting_threshold": {
+        "type": "float",
+        "description": "话题价值阈值",
+        "hint": "「话题值得参与」的概率达到该值才算有兴趣。",
+        "default": 0.5
+      },
+      "max_state_chars": {
+        "type": "int",
+        "description": "发送上下文长度上限",
+        "hint": "超出部分截断更早的历史。",
+        "default": 1200
+      },
+      "history_rounds": {
+        "type": "int",
+        "description": "带入的历史条数",
+        "hint": "除当前消息外额外带入的历史条数。",
+        "default": 4
+      },
+      "air_reading": {
+        "type": "bool",
+        "description": "读空气增强",
+        "hint": "在交给 Jev 的上下文里补上当前发送者、消息指向、对话疲劳等判断信号，并给主判定题写入读空气判据。",
+        "default": true
+      },
+      "ignore_image_judgment": {
+        "type": "bool",
+        "description": "忽视图片判断",
+        "hint": "打开后图片不参与 Jev 判断：纯图片消息直接不回复，上下文里的图片占位也清掉。",
+        "default": false
+      },
+      "transcribe_image_with_model": {
+        "type": "bool",
+        "description": "用图片理解模型转述",
+        "hint": "不忽视图片时打开：先用插件配置的图片理解模型转述图片，再把转述结果交给 Jev。",
+        "default": false
+      },
+      "prompt": {
+        "type": "text",
+        "description": "Jev 提示词",
+        "hint": "留空＝用内置提示词。改这里就是改问 Jev 的话。",
+        "editor_mode": true,
+        "editor_language": "markdown",
+        "default": ""
+      }
+    }
+  },
   "context_compression": {
     "type": "object",
     "description": "[上下文压缩] 渐进式压缩参数",
@@ -298,14 +424,8 @@
       },
       "content_retain_tokens": {
         "type": "int",
-        "description": "正文保留Token预算",
-        "hint": "压缩时从最新消息往前保留的正文消息Token数量。",
-        "default": 10000
-      },
-      "tool_retain_tokens": {
-        "type": "int",
-        "description": "工具消息保留Token预算",
-        "hint": "压缩时从最新消息往前保留的工具调用+结果消息Token数量。",
+        "description": "上下文保留Token预算",
+        "hint": "压缩后账本里至少保留这么多正文Token。群聊是压缩后的全部内容量；私聊另有摘要不占这份预算，实际上下文会更多。",
         "default": 10000
       },
       "forgetting_timeout": {
@@ -316,7 +436,6 @@
       }
     }
   },
-
   "output_rewrite": {
     "type": "object",
     "description": "[输出处理] 输出重写",
@@ -333,6 +452,18 @@
         "description": "清理句末句号",
         "hint": "启用后，会清理换行符之前的中文句号（。），例如「你好。\\n明天见。」变为「你好\\n明天见」。",
         "default": false
+      },
+      "long_text_image_enabled": {
+        "type": "bool",
+        "description": "长回复转长图",
+        "hint": "启用后，超过阈值的纯文本回复会先排版成竖版长图再发送，避免群里刷屏。带艾特、引用或图片的回复保持原样。",
+        "default": true
+      },
+      "long_text_image_threshold": {
+        "type": "int",
+        "description": "转图字数阈值",
+        "hint": "回复字数达到该值才转长图。低于此值直接发文字，因为两句话排成图反而更费劲。",
+        "default": 800
       }
     }
   }

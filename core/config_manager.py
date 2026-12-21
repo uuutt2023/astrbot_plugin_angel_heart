@@ -4,6 +4,8 @@ AngelHeart 插件 - 配置管理器
 支持新版嵌套 object 结构，兼容旧版扁平结构读取。
 """
 
+import math
+
 from astrbot.api import logger
 
 
@@ -32,6 +34,20 @@ class ConfigManager:
         self._profile_store = None
         self._prompt_settings = None
         self._active_chat_id = ""
+        # 视图内缓存本群绑定的模板覆盖值：
+        # 一次决策会读十几个分组字段，逐个解析绑定是重复劳动。
+        self._override = None
+        # 配置版本：热保存后递增，派生状态按它判断是否需要重建
+        self._revision = 0
+
+    @property
+    def revision(self) -> int:
+        """配置版本号。热保存后由 mark_changed() 递增。"""
+        return self._revision
+
+    def mark_changed(self) -> None:
+        """标记配置已变更，让持有派生状态的组件下一轮重建。"""
+        self._revision += 1
 
     def attach_profile_store(self, profile_store) -> None:
         """挂载群聊配置模板存储；重复挂载会替换旧引用。"""
@@ -51,12 +67,26 @@ class ConfigManager:
         记 warning 暴露调用方漏传问题（不抛异常，避免打断运行时）。
         """
         if not chat_id:
-            logger.warning("AngelHeart: for_chat 收到空 chat_id，本次读取将回退全局配置，请检查调用方是否漏传")
+            logger.warning(
+                "AngelHeart: for_chat 收到空 chat_id，本次读取将回退全局配置，请检查调用方是否漏传"
+            )
         view = ConfigManager(self._config)
         view._profile_store = self._profile_store
         view._prompt_settings = self._prompt_settings
         view._active_chat_id = str(chat_id or "")
+        view._revision = self._revision
         return view
+
+    def _resolved_override(self) -> dict:
+        """取本群绑定的模板覆盖值（视图内只解析一次）。"""
+        if self._override is None:
+            store = self._profile_store
+            self._override = (
+                store.resolve_override(self._active_chat_id)
+                if store is not None and self._active_chat_id
+                else {}
+            )
+        return self._override
 
     def _get_grouped(self, group: str, key: str, default=None):
         """从分组中读取配置，兼容旧的扁平格式。
@@ -64,7 +94,7 @@ class ConfigManager:
         优先命中当前群聊绑定模板的覆盖值；其次读全局嵌套结构；最后回退旧扁平 key。
         """
         if self._profile_store is not None and self._active_chat_id:
-            override = self._profile_store.resolve_override(self._active_chat_id)
+            override = self._resolved_override()
             if override:
                 grp = override.get(group)
                 if isinstance(grp, dict) and key in grp:
@@ -75,6 +105,14 @@ class ConfigManager:
             return grp[key]
         # 回退到旧的扁平 key
         return self._config.get(key, default)
+
+    def grouped_value(self, group: str, key: str, default=None):
+        """按分组与原始键名读取配置值。
+
+        供按 schema 键名取值的场景使用（如从全局配置复制模板），
+        避免依赖属性名与键名同名。
+        """
+        return self._get_grouped(group, key, default)
 
     # ========== 顶层配置 ==========
 
@@ -89,6 +127,30 @@ class ConfigManager:
     @property
     def is_reasoning_model(self) -> bool:
         return self._config.get("is_reasoning_model", False)
+
+    @property
+    def decision_backend(self) -> str:
+        """秘书决策方式：llm（轻量秘书模型）/ jev（Jev 决策模型）/ hybrid（Jev 门控 + 秘书模型）。"""
+        backend = str(self._config.get("decision_backend", "llm") or "llm").strip().lower()
+        return backend if backend in ("llm", "jev", "hybrid") else "llm"
+
+    @property
+    def jev_decision(self) -> dict:
+        """Jev 决策端点配置（仅全局，不参与按群模板覆盖）。"""
+        grp = self._config.get("jev_decision")
+        return grp if isinstance(grp, dict) else {}
+
+    @property
+    def jev_decision_enabled(self) -> bool:
+        """Jev 决策是否可用：总开关打开即可。
+
+        判断提供商由宿主的「模型提供商 → 判断」提供：插件配置里选了
+        判断提供商就用它，留空则用宿主当前启用的那个。宿主一个判断
+        提供商都没有时，请求会在传输层报「未配置」，调用方据此回落到
+        秘书模型——与旧版「没填网关地址 → 整条 Jev 路径不启用」一致。
+        """
+        cfg = self.jev_decision
+        return bool(cfg.get("enabled", False))
 
     # ========== timing ==========
 
@@ -179,6 +241,11 @@ class ConfigManager:
         return self._get_grouped("leave_reply", "leave_dense_reply", False)
 
     @property
+    def leave_lone_reply(self) -> bool:
+        """冷场关怀：一个人连续说话没人理他时，是否去理一句。"""
+        return self._get_grouped("leave_reply", "leave_lone_reply", False)
+
+    @property
     def echo_detection_threshold(self) -> int:
         return self._get_grouped("leave_reply", "echo_detection_threshold", 3)
 
@@ -219,11 +286,36 @@ class ConfigManager:
 
     @property
     def block_unapproved_wake_non_command(self) -> bool:
-        return self._get_grouped("wake_interaction", "block_unapproved_wake_non_command", False)
+        return self._get_grouped(
+            "wake_interaction", "block_unapproved_wake_non_command", False
+        )
 
     @property
     def alias(self) -> str:
         return self._get_grouped("wake_interaction", "alias", "AngelHeart")
+
+    @property
+    def ignored_sender_ids(self) -> list[str]:
+        """不触发群聊处理的发送者账号；账号统一按字符串匹配。"""
+        values = self._get_grouped("wake_interaction", "ignored_sender_ids", [])
+        if not isinstance(values, list):
+            return []
+        return [
+            str(value).strip()
+            for value in values
+            if value is not None and str(value).strip()
+        ]
+
+    @property
+    def alias_wake_cooldown_seconds(self) -> float:
+        """昵称唤醒间隔（秒）；零、负数或无效值关闭冷却。"""
+        try:
+            seconds = float(
+                self._get_grouped("wake_interaction", "alias_wake_cooldown_seconds", 1)
+            )
+        except (TypeError, ValueError):
+            return 0.0
+        return seconds if math.isfinite(seconds) and seconds > 0 else 0.0
 
     @property
     def slap_words(self) -> str:
@@ -261,7 +353,9 @@ class ConfigManager:
 
     @property
     def takeover_private_chat_context(self) -> bool:
-        return self._get_grouped("access_control", "takeover_private_chat_context", False)
+        return self._get_grouped(
+            "access_control", "takeover_private_chat_context", False
+        )
 
     # ========== 系统提示词 ==========
 
@@ -288,11 +382,15 @@ class ConfigManager:
 
     @property
     def max_conversation_tokens(self) -> int:
-        return self._get_grouped("context_compression", "max_conversation_tokens", 100000)
+        return self._get_grouped(
+            "context_compression", "max_conversation_tokens", 100000
+        )
 
     @property
     def context_compression_threshold(self) -> float:
-        return self._get_grouped("context_compression", "context_compression_threshold", 0.82)
+        return self._get_grouped(
+            "context_compression", "context_compression_threshold", 0.82
+        )
 
     @property
     def context_content_retain_tokens(self) -> int:
@@ -301,13 +399,6 @@ class ConfigManager:
         if isinstance(grp, dict) and "content_retain_tokens" in grp:
             return grp["content_retain_tokens"]
         return self._config.get("context_content_retain_tokens", 10000)
-
-    @property
-    def context_tool_retain_tokens(self) -> int:
-        grp = self._config.get("context_compression")
-        if isinstance(grp, dict) and "tool_retain_tokens" in grp:
-            return grp["tool_retain_tokens"]
-        return self._config.get("context_tool_retain_tokens", 10000)
 
     @property
     def context_forgetting_timeout(self) -> int:
@@ -326,6 +417,14 @@ class ConfigManager:
     def strip_period_before_newline(self) -> bool:
         return self._get_grouped("output_rewrite", "strip_period_before_newline", False)
 
+    @property
+    def long_text_image_enabled(self) -> bool:
+        return self._get_grouped("output_rewrite", "long_text_image_enabled", True)
+
+    @property
+    def long_text_image_threshold(self) -> int:
+        return self._get_grouped("output_rewrite", "long_text_image_threshold", 800)
+
     # ========== 工具方法 ==========
 
     def get_config_summary(self) -> dict:
@@ -335,17 +434,17 @@ class ConfigManager:
                 "assistant_debounce_time": self.assistant_debounce_time,
                 "secretary_debounce_time": self.secretary_debounce_time,
                 "accelerate_debounce_time": self.accelerate_debounce_time,
-                "cache_expiry": self.cache_expiry,
                 "observation_timeout": self.observation_timeout,
             },
             "context_compression": {
                 "max_conversation_tokens": self.max_conversation_tokens,
                 "context_content_retain_tokens": self.context_content_retain_tokens,
-                "context_tool_retain_tokens": self.context_tool_retain_tokens,
                 "context_forgetting_timeout": self.context_forgetting_timeout,
             },
             "wake_interaction": {
                 "alias": self.alias,
+                "ignored_sender_ids": self.ignored_sender_ids,
+                "alias_wake_cooldown_seconds": self.alias_wake_cooldown_seconds,
                 "enter_on_mention_only": self.enter_on_mention_only,
                 "force_reply_when_summoned": self.force_reply_when_summoned,
             },

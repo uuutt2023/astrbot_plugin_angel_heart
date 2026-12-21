@@ -319,3 +319,174 @@ def test_group_rewrite_replaces_current_astrbot_image_attachment_path_with_ledge
     assert req.extra_user_content_parts[1].text == "[Image Attachment in quoted message: path /AstrBot/data/temp/quoted.jpg]"
     assert cache_path not in req.prompt
     assert "[图片1]" in req.prompt
+
+
+def test_quote_instruction_goes_to_system_prompt_not_user_prompt():
+    """引用协议必须落在系统提示词里。
+
+    放进 req.prompt 的代价不止是位置难看：上游会把 prompt 写进会话历史，
+    每轮重叠一段说明，历史里越叠越多。
+    """
+    import asyncio
+
+    fd, _ = _front_desk()
+    # 绕过平台与宿主设置，只测拼装位置
+    fd._should_manage_quote_target = MagicMock(return_value=True)
+
+    req = SimpleNamespace(
+        contexts=[],
+        prompt="",
+        image_urls=[],
+        extra_user_content_parts=[],
+        system_prompt="BASE SYSTEM",
+    )
+    event = _event("m1")
+    recent_dialogue = [
+        {
+            "role": "user",
+            "content": "当前这一条",
+            "sender_name": "甲",
+            "sender_id": "1001",
+            "timestamp": 1.0,
+            "chat_id": "aiocqhttp:GroupMessage:10000",
+            "source_message_id": "m1",
+        },
+    ]
+
+    asyncio.run(_run_group_rewrite(fd, event, req, recent_dialogue, historical_context=[]))
+
+    assert FrontDesk.QUOTE_INSTRUCTION in req.system_prompt
+    assert FrontDesk.QUOTE_INSTRUCTION not in req.prompt
+    assert "<引用说明>" not in req.prompt
+    # 原有系统提示词与场景说明都要保留，且引用协议排在它们后面
+    assert req.system_prompt.startswith("BASE SYSTEM")
+    assert req.system_prompt.index(FrontDesk.QUOTE_INSTRUCTION) > req.system_prompt.index(
+        "BASE SYSTEM"
+    )
+
+
+def test_quote_instruction_absent_when_quote_target_not_managed():
+    import asyncio
+
+    fd, _ = _front_desk()
+    fd._should_manage_quote_target = MagicMock(return_value=False)
+
+    req = SimpleNamespace(
+        contexts=[],
+        prompt="",
+        image_urls=[],
+        extra_user_content_parts=[],
+        system_prompt="BASE SYSTEM",
+    )
+    event = _event("m1")
+    recent_dialogue = [
+        {
+            "role": "user",
+            "content": "当前这一条",
+            "sender_name": "甲",
+            "sender_id": "1001",
+            "timestamp": 1.0,
+            "chat_id": "aiocqhttp:GroupMessage:10000",
+            "source_message_id": "m1",
+        },
+    ]
+
+    asyncio.run(_run_group_rewrite(fd, event, req, recent_dialogue, historical_context=[]))
+
+    assert FrontDesk.QUOTE_INSTRUCTION not in req.system_prompt
+    assert FrontDesk.QUOTE_INSTRUCTION not in req.prompt
+
+
+def test_rewrite_marks_event_as_prompt_rewritten():
+    """重写完 prompt 要在事件上留下明确标记，供下游插件判断来源。
+
+    下游（如天使之魂）需要区分「正文已带抬头」和「原生裸正文」。
+    靠 angelheart_context 那种旁路上下文去推断，是借来的信号；
+    这个标记是专门给的契约。
+    """
+    import asyncio
+    from unittest.mock import MagicMock as _MagicMock
+
+    fd, _ = _front_desk()
+    fd._should_manage_quote_target = _MagicMock(return_value=False)
+
+    req = SimpleNamespace(
+        contexts=[],
+        prompt="",
+        image_urls=[],
+        extra_user_content_parts=[],
+        system_prompt="BASE SYSTEM",
+    )
+    event = _event("m1")
+    recent_dialogue = [
+        {
+            "role": "user",
+            "content": "当前这一条",
+            "sender_name": "甲",
+            "sender_id": "1001",
+            "timestamp": 1.0,
+            "chat_id": "aiocqhttp:GroupMessage:10000",
+            "source_message_id": "m1",
+        },
+    ]
+
+    asyncio.run(_run_group_rewrite(fd, event, req, recent_dialogue, historical_context=[]))
+
+    assert event.get_extra("angelheart_prompt_rewritten") is True
+
+
+def test_no_context_marks_not_rewritten():
+    """没有可用上下文、根本没重写时，要留 False 而不是什么都不写。
+
+    只写 True 的话，下游没法区分「本插件明确没重写」和「这个版本的插件
+    根本不知道有这回事」，只能退回 angelheart_context 那种旁路判据去猜。
+    """
+    import asyncio
+    from unittest.mock import MagicMock as _MagicMock
+
+    fd, _ = _front_desk()
+    fd._should_manage_quote_target = _MagicMock(return_value=False)
+
+    req = SimpleNamespace(
+        contexts=[],
+        prompt="",
+        image_urls=[],
+        extra_user_content_parts=[],
+        system_prompt="BASE SYSTEM",
+    )
+    event = _event("m1")
+
+    asyncio.run(_run_group_rewrite(fd, event, req, recent_dialogue=[], historical_context=[]))
+
+    assert event.get_extra("angelheart_prompt_rewritten") is False
+
+
+def test_whitelist_rejected_chat_marks_not_rewritten():
+    """白名单外被 @ 唤醒：本插件处理了这条消息，但不重写 prompt。
+
+    这一轮必须留 False。@ 唤醒会绕过入口白名单检查直达回复流程，
+    如果什么都不写，下游会把 angelheart_context 的存在当成「已重写」，
+    把原生裸正文误判成已带抬头，跳过补发言人。
+    """
+    import asyncio
+
+    from astrbot_plugin_angel_heart.main import AngelHeartPlugin
+
+    plugin = AngelHeartPlugin.__new__(AngelHeartPlugin)
+    # 手搓实例：装饰器 track_runtime_handler 要 _runtime_tasks，桩成直接执行
+    plugin._runtime_tasks = SimpleNamespace(run=lambda _event, fn, **_kw: fn())
+    plugin.config_manager = SimpleNamespace(
+        whitelist_enabled=True,
+        takeover_private_chat_context=True,
+        group_chat_enhancement=True,
+    )
+    plugin._get_plain_chat_id = lambda chat_id: str(chat_id).split(":")[-1]
+    plugin._ensure_whitelist = lambda: {"10000"}
+    plugin.front_desk = SimpleNamespace()
+
+    event = _event("m1")
+    event.unified_msg_origin = "aiocqhttp:GroupMessage:999002"
+
+    asyncio.run(plugin.delegate_prompt_rewriting(event, SimpleNamespace()))
+
+    assert event.get_extra("angelheart_prompt_rewritten") is False
