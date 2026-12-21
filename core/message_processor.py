@@ -39,12 +39,16 @@ class MessageProcessor:
     def __init__(self, alias: str):
         self.alias = alias
 
-    def process_message(self, msg: Dict[str, Any]) -> Dict[str, Any]:
+    def process_message(
+        self, msg: Dict[str, Any], keep_image_body: bool = True
+    ) -> Dict[str, Any]:
         """
         处理单条消息，将 ConversationLedger 内部格式转换为上游 context 消息
 
         Args:
             msg: ConversationLedger 中的原始消息字典，包含 role, content, timestamp, image_caption 等字段
+            keep_image_body: 是否保留图片本体。为 False 时只留 ``[Image Ref n]``
+                路径行，图片块不进 content；哪些消息保留由请求重建决定。
 
         Returns:
             处理后的消息字典，标准化为上游 Provider 可接受的格式：
@@ -59,7 +63,7 @@ class MessageProcessor:
             return self._handle_tool_result(msg)
 
         # 处理普通消息
-        return self._handle_regular_message(msg)
+        return self._handle_regular_message(msg, keep_image_body)
 
     def _is_tool_call(self, msg: Dict[str, Any]) -> bool:
         """判断是否为工具调用消息"""
@@ -82,7 +86,9 @@ class MessageProcessor:
         """处理工具结果消息（通常已经是字典，直接返回）"""
         return msg.copy()
 
-    def _handle_regular_message(self, msg: Dict[str, Any]) -> Dict[str, Any]:
+    def _handle_regular_message(
+        self, msg: Dict[str, Any], keep_image_body: bool = True
+    ) -> Dict[str, Any]:
         """处理普通消息（使用已有的图片转述、文本格式化等）"""
         role = msg.get("role", "user")
 
@@ -118,8 +124,8 @@ class MessageProcessor:
         image_ref_text = self._build_image_refs_text(image_components)
 
         # 构建最终内容
-        # 用户消息：无图片 -> 字符串，有图片 -> 多模态列表
-        if not image_components:
+        # 用户消息：无图片（或不保留图片本体）-> 只有文本块，有图片 -> 多模态列表
+        if not image_components or not keep_image_body:
             final_content = [{"type": "text", "text": xml_content}]
             if image_ref_text:
                 final_content.append({"type": "text", "text": image_ref_text})
@@ -168,22 +174,27 @@ class MessageProcessor:
         for item in image_components:
             if not isinstance(item, dict):
                 continue
-            ref = (
-                item.get("cache_path")
-                or item.get("local_file_path")
-                or item.get("original_file_url")
-                or item.get("original_url")
+            # 缓存写入失败时这几个字段存的是完整 data URI，不能抄进路径行
+            image_url = item.get("image_url", {})
+            candidates = (
+                item.get("cache_path"),
+                item.get("local_file_path"),
+                item.get("original_file_url"),
+                item.get("original_url"),
+                image_url.get("url") if isinstance(image_url, dict) else None,
+            )
+            ref = next(
+                (
+                    value
+                    for value in candidates
+                    if isinstance(value, str) and value and not value.startswith("data:")
+                ),
+                "",
             )
 
-            if not ref:
-                image_url = item.get("image_url", {})
-                if isinstance(image_url, dict):
-                    url = image_url.get("url", "")
-                    if isinstance(url, str) and url and not url.startswith("data:"):
-                        ref = url
-
-            if isinstance(ref, str) and ref:
-                refs.append(ref)
+            # 没有本地路径的图（缓存写入失败）也占一行：滑出保留范围后不至于无痕，
+            # 模型至少知道这里有过一张看不到的图
+            refs.append(ref or "(未缓存，无法查看)")
 
         if not refs:
             return ""
@@ -206,6 +217,31 @@ def _get_tool_call_id(tool_call: Any) -> str:
     return str(call_id) if call_id else ""
 
 
+def _get_tool_call_name(tool_call: Any) -> str:
+    """取工具名；dict 与 Pydantic 对象两种形态都认。"""
+    function = (
+        tool_call.get("function")
+        if isinstance(tool_call, dict)
+        else getattr(tool_call, "function", None)
+    )
+    if isinstance(function, dict):
+        name = function.get("name")
+    else:
+        name = getattr(function, "name", None)
+    return str(name) if name else ""
+
+
+def _call_pairing_key(raw_id: str, name: str, message_index: int, call_index: int) -> str:
+    """真实 id 用 id 当配对键；空 id 或等于工具名的兜底 id 按位置生成键。
+
+    Gemini 原生常常不回 functionCall.id，AstrBot 会用工具名兜底。同名工具
+    调两次就会拿到相同的兜底值，那不是真重复，不能按 id 撞车丢掉。
+    """
+    if raw_id and raw_id != name:
+        return f"id:{raw_id}"
+    return f"anon:{message_index}:{call_index}:{name}"
+
+
 def ensure_tool_call_pairing(contexts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """保证每个 function_call 恰好对应一条 function_call_output。
 
@@ -217,34 +253,35 @@ def ensure_tool_call_pairing(contexts: List[Dict[str, Any]]) -> List[Dict[str, A
 
     这里按出现顺序重排一遍，规则只有三条：
     1. 同一次调用的重复回执、找不到对应调用的孤立回执，一律丢弃；
-    2. 同一次调用重复出现在多条 assistant 消息里，只认第一条；
+    2. 同一个真实调用 id 重复出现在多条 assistant 消息里，只认第一条；
+       空 id 与等于工具名的兜底 id 不算重复；
     3. 调用缺回执时补一条 no reply，保证闭合链完整。
 
     顺序不做任何调整：补出来的回执紧跟在它所属的调用之后，不改变原有
     对话次序，也不影响前缀缓存。
     """
     normalized: List[Dict[str, Any]] = []
-    pending: List[str] = []
+    pending: List[Dict[str, Any]] = []
     answered: set[str] = set()
     seen_calls: set[str] = set()
     dropped_outputs = 0
     dropped_calls = 0
 
     def _flush_pending() -> None:
-        for call_id in pending:
-            if call_id in answered:
+        for entry in pending:
+            if entry["key"] in answered:
                 continue
             normalized.append(
                 {
                     "role": "tool",
-                    "tool_call_id": call_id,
+                    "tool_call_id": entry["raw_id"],
                     "content": TOOL_RESULT_PLACEHOLDER,
                 }
             )
-            answered.add(call_id)
+            answered.add(entry["key"])
         pending.clear()
 
-    for item in contexts:
+    for message_index, item in enumerate(contexts):
         if not isinstance(item, dict):
             normalized.append(item)
             continue
@@ -254,12 +291,17 @@ def ensure_tool_call_pairing(contexts: List[Dict[str, Any]]) -> List[Dict[str, A
         if role == "tool":
             raw_call_id = item.get("tool_call_id")
             call_id = str(raw_call_id) if raw_call_id else ""
-            if not call_id or call_id in answered or call_id not in pending:
+            matched = None
+            if call_id:
+                for entry in pending:
+                    if entry["key"] not in answered and entry["raw_id"] == call_id:
+                        matched = entry
+                        break
+            if matched is None:
                 dropped_outputs += 1
                 continue
             normalized.append(item)
-            answered.add(call_id)
-            pending.remove(call_id)
+            answered.add(matched["key"])
             continue
 
         _flush_pending()
@@ -270,14 +312,16 @@ def ensure_tool_call_pairing(contexts: List[Dict[str, Any]]) -> List[Dict[str, A
 
         kept_calls = []
         message_dropped_calls = 0
-        for tool_call in item["tool_calls"]:
-            call_id = _get_tool_call_id(tool_call)
-            if not call_id or call_id in seen_calls:
+        for call_index, tool_call in enumerate(item["tool_calls"]):
+            raw_id = _get_tool_call_id(tool_call)
+            name = _get_tool_call_name(tool_call)
+            key = _call_pairing_key(raw_id, name, message_index, call_index)
+            if key.startswith("id:") and key in seen_calls:
                 dropped_calls += 1
                 message_dropped_calls += 1
                 continue
-            seen_calls.add(call_id)
-            pending.append(call_id)
+            seen_calls.add(key)
+            pending.append({"key": key, "raw_id": raw_id})
             kept_calls.append(tool_call)
 
         if message_dropped_calls and not kept_calls:

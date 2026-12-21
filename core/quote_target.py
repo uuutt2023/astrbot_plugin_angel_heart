@@ -7,6 +7,9 @@
 渲染时编号写进消息头（``[#3 群友: 小白 (ID: ...)]21:05: 内容``），模型要
 引用某条时在正文最前面写 ``[#3]``。发送阶段只解析这个位置，正文中段出现的
 ``[#n]`` 一律当普通文字。
+
+编号后面跟着昵称也认（``[#3 小白]``、``【#3 小白】``）：编号才是引用依据，
+昵称是模型顺手带上的。剥离只动第一个方括号里的内容，方括号外一律是正文。
 """
 
 from __future__ import annotations
@@ -14,8 +17,9 @@ from __future__ import annotations
 import re
 from typing import Any, Optional, Tuple
 
-# 只认正文开头的前缀标记。
-PREFIX_MARKER_RE = re.compile(r"^\s*[\[【]\s*#\s*(\d+)\s*[\]】]\s*")
+# 只认正文开头的前缀标记。编号后面允许跟昵称、ID 等附加文字，
+# 但剥离范围严格限于第一个方括号内：方括号外一个字符都不动。
+PREFIX_MARKER_RE = re.compile(r"^\s*[\[【]\s*#\s*(\d+)[^\]】\n]{0,60}[\]】]")
 
 # 摘要消息不参与编号。账本是内存态，只认私聊产出的这一种 kind。
 _SUMMARY_KINDS = ("context_summary",)
@@ -54,6 +58,8 @@ def is_quotable_message(msg: Any) -> bool:
 def parse_prefix_marker(text: Any) -> Tuple[Optional[int], str]:
     """拆出正文开头的 ``[#n]``，返回 (编号, 剩余正文)。
 
+    编号后面可以跟昵称、ID 等附加文字，一并随第一个方括号删掉。
+    方括号外一律是正文，不参与剥离。
     没有标记、编号不是正整数、或标记不在开头时返回 (None, 原文)。
     """
     source = _text_of(text)
@@ -68,7 +74,8 @@ def parse_prefix_marker(text: Any) -> Tuple[Optional[int], str]:
         return None, source
     if number <= 0:
         return None, source
-    return number, source[match.end() :]
+    rest = source[match.end() :]
+    return number, rest.lstrip()
 
 
 def strip_prefix_marker(text: Any) -> str:

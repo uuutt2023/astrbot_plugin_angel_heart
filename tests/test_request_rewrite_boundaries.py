@@ -20,7 +20,9 @@ def _front_desk():
     angel.astr_context = MagicMock()
     fd = FrontDesk(config, angel)
     fd._provider_supports_images = MagicMock(return_value=False)
-    fd.filter_images_for_provider = MagicMock(side_effect=lambda _chat_id, contexts: contexts)
+    fd.filter_images_for_provider = MagicMock(
+        side_effect=lambda _chat_id, contexts, **_kwargs: contexts
+    )
     return fd, angel
 
 
@@ -185,7 +187,8 @@ def test_group_rewrite_keeps_assistant_history_in_contexts_and_only_current_mess
     assert "回复尽量简短，通常一两句话、20 字左右即可说清。" in temporary_contexts[1]["content"][0]["text"]
     assert "不要正反面讲解，直接给出你认为的最佳结论，不需要推理过程。" in temporary_contexts[1]["content"][0]["text"]
     assert temporary_contexts[1]["angelheart_focus"] is False
-    assert req.system_prompt == "BASE SYSTEM"
+    assert req.system_prompt.startswith("BASE SYSTEM")
+    assert FrontDesk.FORMAT_INSTRUCTION in req.system_prompt
 
 
 def test_group_rewrite_uses_focus_reply_length_when_focus_instruction_hits():

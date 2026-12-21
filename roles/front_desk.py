@@ -18,6 +18,7 @@ from urllib.parse import unquote, urlparse
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
+from astrbot.api.provider import Provider
 from astrbot.core.message.components import At, File, Image, Plain, Reply
 
 # 这几类组件本身就带着内容，主脑不会被核心当空消息跳过，无需补 message_str。
@@ -32,7 +33,13 @@ from ..core.image_processor import ImageProcessor
 from ..core.fishing_direct_reply import FishingDirectReply
 from ..core.message_processor import MessageProcessor, ensure_tool_call_pairing
 from ..core.utils.content_utils import convert_content_to_string
-from ..core.utils.reply_metadata import normalize_reply_targets
+from ..core.utils.image_inline import read_image_as_data_url
+from ..core.utils.reply_metadata import (
+    build_quote_excerpt,
+    normalize_reference_id,
+    normalize_reply_targets,
+    prune_visible_quote_excerpts,
+)
 from ..core.utils.message_hits import (
     build_message_metadata,
     extract_plain_body_from_components,
@@ -41,6 +48,7 @@ from ..core.utils.message_hits import (
     parse_space_phrases,
 )
 from ..core.utils.message_utils import (
+    drop_invalid_history_tool_blocks,
     message_dedup_key,
     normalize_history_tool_pairs,
     retain_complete_history_blocks,
@@ -68,6 +76,24 @@ from ..core.debounce_manager import PROCESS, KILL
 
 # 事件上的 prompt 来源标记，供下游插件（如天使之魂）区分正文是否已带抬头。
 PROMPT_REWRITTEN_KEY = "angelheart_prompt_rewritten"
+
+# 主模型请求里图片的去向，各层只管自己那一件事：
+#
+# - 防抖窗口（DebounceManager）：决定把哪些消息攒成一批交给秘书判断、哪一条
+#   作为当前消息放行。它本身不处理图片，请求重建只借用它的起止边界。
+# - 请求重建（rewrite_prompt_for_llm，挂在 on_llm_request 上，AstrBot 组装请求
+#   之前）：按账本重写 req.contexts / req.prompt，图片的去留在这里定：
+#   - 当前消息自己的图：走 req.image_urls，由 AstrBot 各 Provider 的
+#     assemble_context 读成 base64，这一轮的组装各家都会读本地路径。
+#   - 当前消息之前最近 RECENT_IMAGE_MESSAGE_LIMIT 条群友消息里的图，以及本轮防抖
+#     窗口里的图（秘书是看过这一批才决定回复的，窗口宽于七条时取并集）：保留本体，
+#     由插件自己读成 data URI，格式、尺寸、base64 后体积都先收敛好，收敛不下来的
+#     拿掉只留路径行（core/utils/image_inline.py）。不能交给上游：AstrBot 的 Anthropic 适配器
+#     转换历史时只认 data URI，其余直接丢弃；OpenAI 兼容适配器读不出本地文件时
+#     把路径原样发出去，服务商回 400，坏块留在会话里每轮都炸（#104）。
+#   - 更早的图：只留 [Image Ref n] 路径行，模型需要时调 view_chat_image。
+#     图片数量因此有上限（#51），历史前缀也只在这条边界上变化，前面的缓存不受影响。
+RECENT_IMAGE_MESSAGE_LIMIT = 7
 
 
 def mark_prompt_rewrite_flag(event: Any, rewritten: bool, chat_id: str = "") -> None:
@@ -110,6 +136,13 @@ class FrontDesk:
         "只是顺着话题继续说，不要写。\n"
         "不要写不存在的编号。\n"
         "</引用说明>"
+    )
+    # 格式说明：只禁止复述上下文标记，引用前缀仍按 QUOTE_INSTRUCTION 说明
+    FORMAT_INSTRUCTION = (
+        "<格式说明>\n"
+        "对话里的时间戳、发言人抬头和消息 ID 都是上下文标记，不是你的回复内容。\n"
+        "回答时只写你要说的话，不要复述或模仿这些标记；需要引用时按引用说明写 [#编号]。\n"
+        "</格式说明>"
     )
     QUOTE_SUPPORTED_PLATFORM = "aiocqhttp"
 
@@ -551,16 +584,32 @@ class FrontDesk:
                 else time.time()
             ),
         }
-        # 只保存上游显式引用的 ID；引用链/图片按需读取，避免重复下载和历史递归展开。
+        # 只保存上游显式引用的 ID，不下载被引用的图片、不递归展开引用链。
+        reply_components = [
+            component for component in message_chain if isinstance(component, Reply)
+        ]
         reply_targets = normalize_reply_targets(
-            [
-                getattr(component, "id", None)
-                for component in message_chain
-                if isinstance(component, Reply)
-            ]
+            [getattr(component, "id", None) for component in reply_components]
         )
         if reply_targets:
             new_message["reply_to_message_ids"] = reply_targets
+            # 被引用的消息模型不一定能按 ID 找到（引用助理自己的话：助理消息不渲染
+            # 编号；或目标早于上下文、之后被整理掉），总是存一行摘要；目标在最终
+            # 上下文里可按 ID 找到时，请求重建再把它去掉（prune_visible_quote_excerpts）。
+            excerpts = {}
+            for component in reply_components:
+                target = normalize_reference_id(getattr(component, "id", None))
+                if not target or target not in reply_targets or target in excerpts:
+                    continue
+                excerpt = build_quote_excerpt(
+                    getattr(component, "sender_nickname", ""),
+                    getattr(component, "message_str", ""),
+                    has_other_content=bool(getattr(component, "chain", None)),
+                )
+                if excerpt:
+                    excerpts[target] = excerpt
+            if excerpts:
+                new_message["reply_quote_excerpts"] = excerpts
         # 6. 将消息添加到 Ledger。上下文清理由压缩策略统一控制，不再因离场状态触发。
         self.context.conversation_ledger.add_message(chat_id, new_message)
 
@@ -1060,6 +1109,7 @@ class FrontDesk:
                     work_id,
                     status="done",
                     result_summary=f"不回复：{reason}",
+                    assistant_visible=False,
                 )
             except Exception:
                 pass
@@ -1089,6 +1139,7 @@ class FrontDesk:
                     message_id,
                     status="failed",
                     result_summary="秘书处理异常",
+                    assistant_visible=False,
                 )
             except Exception:
                 pass
@@ -1513,42 +1564,34 @@ class FrontDesk:
 
         if role == "assistant":
             content = record.get("content", "")
-            tool_calls = record.get("tool_calls")
-            if content is None and not tool_calls:
-                return None
-
+            # 倒灌不带工具消息：assistant 的 tool_calls 去掉，只留可见文本；
+            # 没有文本就整条跳过（工具结果在下面的 tool 分支一律丢弃）。
             normalized_content = serialize_content_parts(content)
-            if isinstance(normalized_content, list) and not normalized_content:
-                normalized_content = []
-            elif normalized_content is None:
-                normalized_content = [] if tool_calls else ""
-
-            converted = {
+            if isinstance(normalized_content, list):
+                has_text = any(
+                    isinstance(part, dict)
+                    and part.get("type") == "text"
+                    and str(part.get("text") or "").strip()
+                    for part in normalized_content
+                )
+            else:
+                has_text = bool(
+                    isinstance(normalized_content, str)
+                    and normalized_content.strip()
+                )
+            if not has_text:
+                return None
+            return {
                 "role": "assistant",
                 "content": normalized_content,
                 "sender_id": "assistant",
                 "sender_name": "assistant",
                 "source": "astrbot_conversation",
             }
-            if tool_calls:
-                converted["tool_calls"] = serialize_content_parts(tool_calls)
-                converted["is_structured_toolcall"] = True
-            return converted
 
         if role == "tool":
-            content = record.get("content", "")
-            normalized_content = serialize_content_parts(content)
-            if normalized_content is None:
-                normalized_content = ""
-            return {
-                "role": "tool",
-                "content": normalized_content,
-                "tool_call_id": record.get("tool_call_id"),
-                "sender_id": "tool",
-                "sender_name": "tool_result",
-                "source": "astrbot_conversation",
-                "is_structured_toolcall": True,
-            }
+            # 倒灌不要工具消息：工具回执一律跳过。
+            return None
 
         return None
 
@@ -1812,21 +1855,22 @@ class FrontDesk:
         return self._config_manager
 
     def filter_images_for_provider(
-        self, chat_id: str, contexts: List[Dict]
+        self, chat_id: str, contexts: List[Dict], provider: Provider | None = None
     ) -> List[Dict]:
         """
         根据 Provider 的 modalities 配置过滤图片内容
 
         Args:
-            chat_id: 聊天ID，用于获取当前使用的 provider
+            chat_id: 聊天ID，用于获取会话默认 provider
             contexts: 消息上下文列表
+            provider: 本次请求选中的聊天 provider
 
         Returns:
             过滤后的消息上下文列表
         """
         try:
-            # 获取当前使用的 provider
-            provider = self.context.astr_context.get_using_provider(chat_id)
+            if provider is None:
+                provider = self.astr_context.get_using_provider(chat_id)
             if not provider:
                 logger.debug(
                     f"AngelHeart[{chat_id}]: 无法获取当前 provider，跳过图片过滤"
@@ -2373,10 +2417,23 @@ class FrontDesk:
         """兼容旧接口：is_processed 已退役，空操作。"""
         return
 
-    def _provider_supports_images(self, chat_id: str) -> bool:
-        """判断当前会话使用的主模型是否支持图片输入。"""
+    def _selected_chat_provider(self, event: AstrMessageEvent) -> Provider | None:
+        """读取本次选中的聊天模型，无有效选择时由调用方使用会话默认。"""
+        get_extra = getattr(event, "get_extra", None)
+        selected = get_extra("selected_provider") if callable(get_extra) else None
+        if isinstance(selected, str) and selected:
+            provider = self.astr_context.get_provider_by_id(selected)
+            if isinstance(provider, Provider):
+                return provider
+        return None
+
+    def _provider_supports_images(
+        self, chat_id: str, provider: Provider | None = None
+    ) -> bool:
+        """判断主模型是否支持图片输入。"""
         try:
-            provider = self.astr_context.get_using_provider(chat_id)
+            if provider is None:
+                provider = self.astr_context.get_using_provider(chat_id)
             if not provider:
                 return False
             provider_config = getattr(provider, "provider_config", {}) or {}
@@ -2388,9 +2445,11 @@ class FrontDesk:
             logger.debug(f"AngelHeart[{chat_id}]: 判断 Provider 图片能力失败: {e}")
             return False
 
-    def _should_preserve_current_image_urls(self, chat_id: str) -> bool:
+    def _should_preserve_current_image_urls(
+        self, chat_id: str, provider: Provider | None = None
+    ) -> bool:
         """主模型支持图片时，当前事件图片保持 AstrBot 原生传递。"""
-        return self._provider_supports_images(chat_id)
+        return self._provider_supports_images(chat_id, provider)
 
     def _build_contexts_with_processor(
         self,
@@ -2400,10 +2459,17 @@ class FrontDesk:
         chat_id: str,
         current_message_id: str,
         scene_hint: str | None = None,
+        window_message_ids: set[str] | None = None,
     ) -> List[Dict]:
         """使用 MessageProcessor 构建上下文列表
 
         编号写在消息本身（quote_no），渲染抬头时自然带上，不需要额外映射。
+        当前消息之前最近 ``RECENT_IMAGE_MESSAGE_LIMIT`` 条群友消息、以及本轮防抖窗口
+        里的消息保留图片本体，更早的只留 ``[Image Ref n]`` 路径行，规则见该常量的注释。
+
+        Args:
+            window_message_ids: 本轮防抖窗口内消息的 ``source_message_id``。秘书是把
+                这一批一起看过才决定回复的，窗口宽于七条时也不能让前面几条的图退化。
         """
         new_contexts = []
         if scene_hint:
@@ -2412,31 +2478,106 @@ class FrontDesk:
                 {"role": "user", "content": [{"type": "text", "text": scene_hint}]}
             )
 
-        # 1) 历史消息（不编号）
+        def is_current(msg: Dict) -> bool:
+            return bool(current_message_id) and (
+                str(msg.get("source_message_id", "") or "") == current_message_id
+            )
+
+        # 从新往旧数群友消息；助理、工具记录不占名额，它们不带群友发的图
+        keep_image_ids = set()
+        for msg in reversed(recent_dialogue):
+            if len(keep_image_ids) >= RECENT_IMAGE_MESSAGE_LIMIT:
+                break
+            if (
+                not is_current(msg)
+                and msg.get("role") == "user"
+                and msg.get("sender_name") != "tool_result"
+            ):
+                keep_image_ids.add(id(msg))
+        if window_message_ids:
+            for msg in recent_dialogue:
+                if (
+                    not is_current(msg)
+                    and str(msg.get("source_message_id", "") or "") in window_message_ids
+                ):
+                    keep_image_ids.add(id(msg))
+
+        # 1) 历史消息（不编号）：摘要前缀，一律不带图片本体
         for msg in historical_context:
-            processed_msg = processor.process_message(msg)
+            processed_msg = processor.process_message(msg, keep_image_body=False)
             new_contexts.append(processed_msg)
 
         # 2) 最新消息（按当前消息 ID 过滤，避免与 req.prompt 对应的新消息重复）
+        stripped = 0
         for msg in recent_dialogue:
-            if (
-                current_message_id
-                and str(msg.get("source_message_id", "") or "") == current_message_id
-            ):
+            if is_current(msg):
                 continue
-            processed_msg = processor.process_message(msg)
-            new_contexts.append(processed_msg)
+            keep = id(msg) in keep_image_ids
+            content = msg.get("content")
+            if not keep and isinstance(content, list) and any(
+                isinstance(item, dict) and item.get("type") == "image_url"
+                for item in content
+            ):
+                stripped += 1
+            new_contexts.append(processor.process_message(msg, keep_image_body=keep))
 
+        if stripped:
+            logger.debug(
+                f"AngelHeart[{chat_id}]: {stripped} 条较早的带图消息只留路径行，"
+                f"不带图片本体（保留最近 {RECENT_IMAGE_MESSAGE_LIMIT} 条群友消息与防抖窗口）"
+            )
         return new_contexts
+
+    def _debounce_window_message_ids(
+        self, recent_dialogue: List[Dict], event: Any
+    ) -> set[str]:
+        """本轮防抖窗口（起点到终点）内消息的 ``source_message_id``；没有窗口返回空集。"""
+        try:
+            manager = self.context.debounce_manager
+            start_id = str(manager.get_start_message_id(event) or "")
+            end_id = str(manager.get_end_message_id(event) or "")
+        except Exception:
+            return set()
+        if not start_id or not end_id:
+            return set()
+
+        ids = [str(msg.get("source_message_id", "") or "") for msg in recent_dialogue]
+        if start_id not in ids or end_id not in ids:
+            return set()
+        start_idx = ids.index(start_id)
+        end_idx = len(ids) - 1 - ids[::-1].index(end_id)
+        if end_idx < start_idx:
+            return set()
+        return {sid for sid in ids[start_idx : end_idx + 1] if sid}
+
+    def _is_gemini_protocol(self, chat_id: str) -> bool:
+        """当前会话主模型是否走 Gemini 原生协议（google-genai 适配器）。"""
+        try:
+            provider = self.astr_context.get_using_provider(chat_id)
+        except Exception:
+            return False
+        if provider is None:
+            return False
+        provider_config = getattr(provider, "provider_config", None) or {}
+        return provider_config.get("type") == "googlegenai_chat_completion"
 
     def _ensure_tool_call_pairing(
         self, chat_id: str, contexts: List[Dict]
     ) -> List[Dict]:
-        """工具链收口，出请求前保证调用与回执一一配对。"""
+        """工具链收口，出请求前保证调用与回执一一配对。
+
+        Gemini 原生协议不走转纯文本：残缺/重复的历史工具块直接删除，
+        免得 tool 回执变成 role=user 文本后移动当前轮边界，导致签名校验 400。
+        """
         try:
-            normalized = ensure_tool_call_pairing(
-                normalize_history_tool_pairs(contexts)
-            )
+            if self._is_gemini_protocol(chat_id):
+                normalized = ensure_tool_call_pairing(
+                    drop_invalid_history_tool_blocks(contexts)
+                )
+            else:
+                normalized = ensure_tool_call_pairing(
+                    normalize_history_tool_pairs(contexts)
+                )
         except Exception as e:
             logger.error(
                 f"AngelHeart[{chat_id}]: 工具链收口失败，按原样下发: {e}", exc_info=True
@@ -2477,48 +2618,51 @@ class FrontDesk:
         except Exception as e:
             logger.debug(f"AngelHeart[{chat_id}]: 请求快照记录失败: {e}")
 
-    def _collect_non_current_image_urls(
-        self, recent_dialogue: List[Dict], current_message_id: str
-    ) -> List[str]:
-        """收集阻塞聚合中非当前消息的图片。"""
-        return self._collect_image_urls_by_message(
-            recent_dialogue,
-            current_message_id,
-            include_current=False,
-        )
+    async def _inline_context_images(
+        self, chat_id: str, contexts: List[Dict]
+    ) -> List[Dict]:
+        """把上下文里保留下来的图片块全部读成 data URI。
 
-    def _collect_debounce_window_extra_image_urls(
-        self,
-        recent_dialogue: List[Dict],
-        event: Any,
-        current_message_id: str,
-    ) -> List[str]:
-        """只收集防抖窗口内非当前消息的图片，避免把整段历史搬到最新附件上。"""
-        try:
-            start_id = str(
-                self.context.debounce_manager.get_start_message_id(event) or ""
+        到这一步，只有最近 ``RECENT_IMAGE_MESSAGE_LIMIT`` 条群友消息里的图还带着
+        本体。读不出、格式收敛不了、超过大小上限的，直接从 content 里拿掉，
+        这条消息的 ``[Image Ref n]`` 路径行还在，模型需要时可以调看图工具。
+        """
+        result = []
+        dropped = 0
+        for msg in contexts:
+            content = msg.get("content")
+            if not isinstance(content, list) or not any(
+                isinstance(item, dict) and item.get("type") == "image_url"
+                for item in content
+            ):
+                result.append(msg)
+                continue
+
+            new_content = []
+            for item in content:
+                if not isinstance(item, dict) or item.get("type") != "image_url":
+                    new_content.append(item)
+                    continue
+                ref = self._image_item_request_url(item)
+                data_url = await asyncio.to_thread(read_image_as_data_url, ref)
+                if not data_url:
+                    dropped += 1
+                    logger.debug(
+                        f"AngelHeart[{chat_id}]: 图片无法转成 data URI，已从上下文拿掉: "
+                        f"{(ref or '<空>')[:120]}"
+                    )
+                    continue
+                image_url = item.get("image_url")
+                image_url = dict(image_url) if isinstance(image_url, dict) else {}
+                image_url["url"] = data_url
+                new_content.append({**item, "image_url": image_url})
+            result.append({**msg, "content": new_content})
+
+        if dropped:
+            logger.info(
+                f"AngelHeart[{chat_id}]: 本次请求有 {dropped} 张保留图片无法转成 data URI，只留路径。"
             )
-            end_id = str(self.context.debounce_manager.get_end_message_id(event) or "")
-        except Exception:
-            return []
-
-        if not start_id or not end_id:
-            return []
-
-        # 找到窗口在 recent_dialogue 中的切片；找不到视为无窗口
-        start_idx = -1
-        end_idx = -1
-        for idx, msg in enumerate(recent_dialogue):
-            sid = str(msg.get("source_message_id", "") or "")
-            if sid == start_id and start_idx == -1:
-                start_idx = idx
-            if sid == end_id:
-                end_idx = idx
-        if start_idx == -1 or end_idx == -1 or end_idx < start_idx:
-            return []
-
-        window = recent_dialogue[start_idx : end_idx + 1]
-        return self._collect_non_current_image_urls(window, current_message_id)
+        return result
 
     def _collect_current_image_urls(
         self, recent_dialogue: List[Dict], current_message_id: str
@@ -2577,31 +2721,6 @@ class FrontDesk:
                     seen.add(url)
 
         return image_urls
-
-    def _append_extra_image_urls_to_request(self, req: Any, image_urls: List[str]):
-        """把非当前消息的 ledger 图片追加为当前请求的额外多模态块。"""
-        if not image_urls:
-            return
-
-        try:
-            from astrbot.core.agent.message import ImageURLPart
-        except Exception as e:
-            logger.warning(f"AngelHeart: 无法导入 ImageURLPart，跳过聚合图片追加: {e}")
-            return
-
-        if (
-            not hasattr(req, "extra_user_content_parts")
-            or req.extra_user_content_parts is None
-        ):
-            req.extra_user_content_parts = []
-
-        for url in image_urls:
-            try:
-                req.extra_user_content_parts.append(
-                    ImageURLPart(image_url={"url": url})
-                )
-            except Exception as e:
-                logger.warning(f"AngelHeart: 追加聚合图片失败: {e}")
 
     def _replace_current_image_attachment_paths(
         self, req: Any, current_image_urls: List[str]
@@ -2707,12 +2826,15 @@ class FrontDesk:
         scene_prompt: str | None = None,
         preserve_current_image_urls: bool = False,
         current_image_urls: List[str] | None = None,
-        extra_image_urls: List[str] | None = None,
         quote_instruction: str | None = None,
+        chat_id: str | None = None,
     ):
         """更新请求对象"""
-        # 完全覆盖原有的 contexts
-        req.contexts = normalize_history_tool_pairs(contexts)
+        # 完全覆盖原有的 contexts；Gemini 协议已在收口处删除坏块，不再转文本。
+        if chat_id and self._is_gemini_protocol(chat_id):
+            req.contexts = contexts
+        else:
+            req.contexts = normalize_history_tool_pairs(contexts)
 
         # 只在当前提示词有效时覆盖 req.prompt；否则保留原始当前轮输入。
         if self._is_valid_final_prompt(final_prompt):
@@ -2720,7 +2842,6 @@ class FrontDesk:
             if preserve_current_image_urls:
                 if current_image_urls:
                     req.image_urls = current_image_urls
-                self._append_extra_image_urls_to_request(req, extra_image_urls or [])
             else:
                 req.image_urls = []
             self._replace_current_image_attachment_paths(req, current_image_urls or [])
@@ -2730,6 +2851,7 @@ class FrontDesk:
         system_parts = [original_system_prompt] if original_system_prompt else []
         if scene_prompt:
             system_parts.append(scene_prompt.format(alias=alias))
+        system_parts.append(self.FORMAT_INSTRUCTION)
         if quote_instruction:
             system_parts.append(quote_instruction)
         req.system_prompt = "\n\n".join(system_parts)
@@ -2765,7 +2887,6 @@ class FrontDesk:
         should_mark_processed = False
         scene_hint = None
         scene_prompt = None
-        preserve_current_image_urls = self._should_preserve_current_image_urls(chat_id)
         manage_quote_target = bool(
             allow_quote_target
         ) and self._should_manage_quote_target(chat_id, event)
@@ -2783,6 +2904,10 @@ class FrontDesk:
             mark_prompt_rewrite_flag(event, False, chat_id)
             return
         recent_dialogue, historical_context, _ = conv
+        # 引用摘要只给按 ID 找不到目标的消息看，目标就在这次上下文里的去掉
+        pruned = prune_visible_quote_excerpts(historical_context + recent_dialogue)
+        historical_context = pruned[: len(historical_context)]
+        recent_dialogue = pruned[len(historical_context) :]
         if not recent_dialogue and not historical_context:
             logger.debug(f"AngelHeart[{chat_id}]: 暂无可用上下文，跳过重构。")
             mark_prompt_rewrite_flag(event, False, chat_id)
@@ -2811,6 +2936,9 @@ class FrontDesk:
             chat_id,
             current_message_id,
             scene_hint,
+            window_message_ids=self._debounce_window_message_ids(
+                recent_dialogue, event
+            ),
         )
 
         # 3.1 渲染当前 prompt
@@ -2831,13 +2959,6 @@ class FrontDesk:
             chat_id, event, req
         )
         new_contexts[:0] = persona_examples
-        extra_image_urls = (
-            self._collect_debounce_window_extra_image_urls(
-                recent_dialogue, event, current_message_id
-            )
-            if preserve_current_image_urls
-            else []
-        )
         current_image_urls = self._collect_current_image_urls(
             recent_dialogue, current_message_id
         )
@@ -2858,12 +2979,21 @@ class FrontDesk:
             new_contexts.append(length_context)
 
         # 5. 根据 Provider 的 modalities 配置过滤图片内容
-        new_contexts = self.filter_images_for_provider(chat_id, new_contexts)
+        provider = self._selected_chat_provider(event)
+        preserve_current_image_urls = self._should_preserve_current_image_urls(
+            chat_id, provider=provider
+        )
+        new_contexts = self.filter_images_for_provider(
+            chat_id, new_contexts, provider=provider
+        )
 
         # 5.1 剔除本地文件已失效的图片块，避免本地路径透传给只认 base64/http 的上游
         new_contexts = self._strip_invalid_context_images(chat_id, new_contexts)
 
-        # 5.2 工具链收口：每个 function_call 必须恰好一条 function_call_output
+        # 5.2 保留下来的图片由插件自己读成 data URI，不交给上游解析本地路径
+        new_contexts = await self._inline_context_images(chat_id, new_contexts)
+
+        # 5.3 工具链收口：每个 function_call 必须恰好一条 function_call_output
         new_contexts = self._ensure_tool_call_pairing(chat_id, new_contexts)
 
         # 6. 更新请求对象
@@ -2875,8 +3005,8 @@ class FrontDesk:
             scene_prompt,
             preserve_current_image_urls=preserve_current_image_urls,
             current_image_urls=current_image_urls,
-            extra_image_urls=extra_image_urls,
             quote_instruction=quote_instruction,
+            chat_id=chat_id,
         )
 
         # 6.1 记录本次请求摘要（只进内存环形队列，供 WebUI 排查请求体问题）

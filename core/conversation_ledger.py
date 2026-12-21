@@ -5,6 +5,7 @@ import aiohttp
 import io
 import base64
 import os
+import re
 from PIL import Image
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
@@ -20,6 +21,8 @@ from .utils.reply_metadata import (
 
 # 条件导入：当缺少astrbot依赖时使用Mock
 from astrbot.api import logger
+from astrbot.api.provider import Provider
+from mcp.types import CallToolResult, ImageContent
 
 # 通用图片转述提示词：Jev 判定与自动转述共用，dHash 缓存因此可以互通
 GENERIC_CAPTION_PROMPT = "这是一张群聊图片，根据情景准确描述该图片"
@@ -427,7 +430,17 @@ class ConversationLedger:
         # 1. 同一把会话锁内写完整批，读者要么全见要么全不见
         ledger = self._get_or_create_ledger(chat_id)
         with self._get_chat_lock(chat_id):
-            for message in messages:
+            for raw_message in messages:
+                # 不原地改写调用方传入的对象；助理消息入库前清洗仿写开头
+                message = dict(raw_message)
+                if message.get("role") == "assistant":
+                    original_content = message.get("content")
+                    sanitized_content = utils.sanitize_assistant_content(
+                        original_content
+                    )
+                    if sanitized_content is not original_content:
+                        message["content"] = sanitized_content
+
                 # is_processed 已退役，写入时清理旧字段
                 message.pop("is_processed", None)
                 if "chat_id" not in message:
@@ -1114,6 +1127,139 @@ class ConversationLedger:
 
         return ""
 
+    def _collect_chat_image_refs(self, chat_id: str) -> set[str]:
+        """收集本会话账本里出现过的图片引用，作为可查看范围。"""
+        ledger = self._get_or_create_ledger(chat_id)
+        refs = self._collect_message_image_refs(ledger.get("messages") or [])
+        return {self._normalize_image_ref(ref) for ref in refs if ref}
+
+    @staticmethod
+    def _normalize_image_ref(ref: str) -> str:
+        """把图片引用规范成可比较的键。"""
+        value = str(ref or "").strip()
+        if value.startswith("file://"):
+            parsed = urlparse(value)
+            value = unquote(parsed.path or "")
+            if os.name == "nt" and re.match(r"^/[A-Za-z]:", value):
+                value = value[1:]
+        if value.startswith(("http://", "https://", "data:")):
+            return value
+        try:
+            return os.path.normcase(os.path.realpath(value))
+        except OSError:
+            return os.path.normcase(os.path.normpath(value))
+
+    def _current_model_can_see_images(
+        self, chat_id: str, astr_context, selected_provider_id: str | None = None
+    ) -> bool:
+        """检查本次请求选择的模型，找不到时使用会话模型。"""
+        try:
+            provider = None
+            if isinstance(selected_provider_id, str) and selected_provider_id:
+                provider = astr_context.get_provider_by_id(selected_provider_id)
+            if not isinstance(provider, Provider):
+                provider = astr_context.get_using_provider(chat_id)
+        except Exception:
+            return False
+        if not provider:
+            return False
+        config = getattr(provider, "provider_config", None) or {}
+        try:
+            modalities = config.get("modalities", None)
+        except AttributeError:
+            return False
+        if not modalities:
+            return True
+        return "image" in modalities
+
+    # Provider 普遍接受的图片格式。不在表里的格式不能凭空贴一个 MIME 发出去
+    # （字节是 AVIF、标签写 PNG，服务端解析失败同样是 400），得按真实内容重编码。
+    _INLINE_IMAGE_MIME = {
+        "JPEG": "image/jpeg",
+        "PNG": "image/png",
+        "WEBP": "image/webp",
+        "GIF": "image/gif",
+    }
+
+    @classmethod
+    def _build_image_content_result(cls, raw_image_data: bytes):
+        """把原始图片字节封装成可直接交给多模态模型的内容结果。
+
+        MIME 必须与字节一致：白名单外的格式真实转码成 PNG，解不开的返回 None，
+        由调用方给出失败说明——坏图不发出去。
+        """
+        try:
+            with Image.open(io.BytesIO(raw_image_data)) as img:
+                image_format = (img.format or "").upper()
+                mime_type = cls._INLINE_IMAGE_MIME.get(image_format)
+                if mime_type is None:
+                    buffer = io.BytesIO()
+                    img.convert("RGBA").save(buffer, format="PNG")
+                    raw_image_data = buffer.getvalue()
+                    mime_type = "image/png"
+        except Exception as exc:
+            logger.warning(f"AngelHeart: 看图工具无法解码图片: {exc}")
+            return None
+        encoded = base64.b64encode(raw_image_data).decode("utf-8")
+        return CallToolResult(
+            content=[ImageContent(type="image", data=encoded, mimeType=mime_type)]
+        )
+
+    async def view_chat_image(
+        self,
+        chat_id: str,
+        path: str,
+        focus: str = "",
+        caption_provider_id: str = "",
+        astr_context=None,
+        selected_provider_id: str | None = None,
+    ):
+        """查看本会话聊天记录中出现过的图片。
+
+        只接受本会话账本里登记过的图片引用。当前模型能看图时直接交回图片本体，
+        不能看图时退化为文字描述。
+        """
+        if not isinstance(path, str) or not path.strip():
+            return (
+                "拒绝：path 为空。需要填本会话图片记录里的完整路径，"
+                "例如 [Image Ref 1] 后面那一行。"
+            )
+        path = path.strip()
+        if self._normalize_image_ref(path) not in self._collect_chat_image_refs(
+            chat_id
+        ):
+            return (
+                "拒绝：这条路径不在本会话的图片记录里。只能查当前会话历史消息"
+                "或当前消息中出现过的图，其它会话的缓存路径、自己拼出的路径都算越界。"
+                "改用记录里已有的文字描述；确实需要这张图，就请用户重发一次。"
+            )
+
+        raw_image_data = await self._load_image_bytes(path)
+        if not raw_image_data:
+            return (
+                "读取失败：文件不存在或读不出来，这张图的缓存可能已被清理。"
+                "改用记录里已有的文字描述；确实需要这张图，就请用户重发一次。"
+            )
+
+        if self._current_model_can_see_images(
+            chat_id, astr_context, selected_provider_id
+        ):
+            image_result = self._build_image_content_result(raw_image_data)
+            if image_result is None:
+                return (
+                    "读取失败：文件内容不是有效图片，可能已损坏。"
+                    "改用记录里已有的文字描述；确实需要这张图，就请用户重发一次。"
+                )
+            return image_result
+
+        return await self.describe_image(
+            chat_id=chat_id,
+            path=path,
+            focus=(focus or "").strip() or "描述这张图片的主要内容",
+            caption_provider_id=caption_provider_id,
+            astr_context=astr_context,
+        )
+
     async def describe_image(
         self,
         chat_id: str,
@@ -1124,10 +1270,8 @@ class ConversationLedger:
     ) -> str:
         """针对单张图片，按关注点返回文字理解结果。
 
-        路径不做账本白名单限制：工具注册在 AstrBot 全局工具列表，
-        外部 Agent 会话可见的是 AstrBot 自己的 media/temp 路径体系，
-        账本校验会把合法调用全部拦死。路径合法性由
-        ``_load_image_bytes`` 内部的协议白名单、敏感路径拦截、
+        只作为模型不能看图时的兜底路径使用，调用方已先行校验路径出自本会话账本。
+        路径合法性由 ``_load_image_bytes`` 内部的协议白名单、敏感路径拦截、
         大小限制与存在性检查兜底。
         """
         if not isinstance(path, str) or not path.strip():
