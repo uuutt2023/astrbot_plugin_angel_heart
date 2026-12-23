@@ -176,6 +176,25 @@ verdict = await judge_reply(
 
 需要宿主支持插件服务能力（AstrBot 4.30.5 已验证）；老宿主上本插件照常运行，只是不注册该服务。
 
+<a id="collab-branch"></a>
+
+## 协作分支（跨插件协作锚点）
+
+| 项目 | 值 |
+|---|---|
+| 本仓库协作分支 | `feat/collab-phase1` |
+| 本仓库协作提交 | `3da891f` feat(service): 提供 reply-judge 插件服务 |
+| 协作方 emotionai_pro | `uuutt2023/astrbot_plugin_emotionai_pro` @ `feat/collab-phase1`（提供 `emotion-state`） |
+| 协作方 self_learning | `uuutt2023/astrbot_plugin_self_learning` @ `feat/collab-phase1`（消费本插件的 `reply-judge`） |
+| 宿主版本要求 | AstrBot ≥ 4.30.4（`@service_contract` / `ctx.service` 属 beta 能力） |
+
+三个仓库统一使用 `feat/collab-phase1` 作为协作分支名。本分支从 `master` 创建，
+`master` 保留不动、不做 force push。
+
+插件 ID 取自 `metadata.yaml` 的 `author/name`，本 fork 保留上游署名，
+因此消费方配置的 provider 仍是 `kawayiYokami/astrbot_plugin_angel_heart`（不是 GitHub 账号名）。
+
+
 ## 天使五件套
 
 同一只粉毛天使的五个能力化身：
