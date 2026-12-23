@@ -156,6 +156,32 @@ class AngelHeartPlugin(Star):
 
         logger.info("💖 AngelHeart智能回复员初始化完成 (事件扣押机制 V2 已启用)")
 
+    async def initialize(self) -> None:
+        """AstrBot 初始化钩子。
+
+        宿主在这一步打开插件服务的生命周期作用域，``ctx.service.provide()``
+        只能在这里调用（作用域外调用会抛 RuntimeError）。
+        """
+        self._provide_plugin_services()
+
+    def _provide_plugin_services(self) -> None:
+        """注册进程内插件服务 ``reply-judge``。
+
+        协作方（Self Learning 等）通过 ``ctx.service.require()`` / ``attach()``
+        按服务 ID 取用本插件「是否接话」的判定，避免它们自己再实现一套。
+
+        兼容处理：``service_contract`` 与 ``ctx.service`` 都是较新的宿主能力，
+        老版本宿主上直接跳过注册（局部 import，不在模块加载期引入依赖）。
+        注册失败只记一条警告 —— 对外服务是旁路能力，不能因为它把插件启动
+        整条链路带崩。
+        """
+        try:
+            from .core.reply_judge_service import provide_reply_judge_service
+
+            provide_reply_judge_service(self)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"AngelHeart: 注册插件服务失败（不影响插件运行）: {e}")
+
     # --- 核心事件处理 ---
     @filter.event_message_type(
         filter.EventMessageType.GROUP_MESSAGE | filter.EventMessageType.PRIVATE_MESSAGE,

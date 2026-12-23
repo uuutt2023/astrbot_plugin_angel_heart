@@ -246,6 +246,55 @@ astrbot_api_star_module.Star = Star
 astrbot_api_star_module.Context = Context
 astrbot_api_star_module.register = _noop_decorator
 
+# ---- astrbot.api.star.service_contract ----
+#
+# 复刻宿主 astrbot/core/star/service_contract.py 的关键语义：小写 kebab-case
+# 校验、必须直接继承 Protocol、只允许公开 async 方法。单测要能真正拦住
+# 「服务 ID 不合规」「协议写错」这两类错误，所以不能只做 no-op 装饰器。
+import re as _re
+import inspect as _inspect
+from typing import Protocol as _Protocol
+
+_SERVICE_NAME = _re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
+
+
+def _service_contract(service_id):
+    if not _SERVICE_NAME.fullmatch(service_id):
+        raise ValueError(
+            f"Invalid service name: {service_id!r}. Use lowercase kebab case."
+        )
+
+    def decorate(contract):
+        if _Protocol not in contract.__bases__ or (
+            "__astrbot_service_id__" in vars(contract)
+        ):
+            raise ValueError(
+                "Declare a service on a class inheriting directly from Protocol"
+            )
+        methods = [
+            method
+            for name, method in vars(contract).items()
+            if not name.startswith("_")
+        ]
+        if (
+            not methods
+            or any(not _inspect.iscoroutinefunction(method) for method in methods)
+            or any(
+                not name.startswith("_")
+                for name in getattr(contract, "__annotations__", {})
+            )
+        ):
+            raise ValueError(
+                "A service protocol must declare only public async methods"
+            )
+        setattr(contract, "__astrbot_service_id__", service_id)
+        return contract
+
+    return decorate
+
+
+astrbot_api_star_module.service_contract = _service_contract
+
 astrbot_api_provider_module.Provider = Provider
 astrbot_api_provider_module.ProviderRequest = ProviderRequest
 astrbot_api_provider_module.LLMResponse = LLMResponse

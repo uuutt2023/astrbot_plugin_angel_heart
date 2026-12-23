@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.10.0 - 2026-12-23
+
+新增进程内插件服务 `reply-judge`，把「这条消息要不要接话」的判断对外只读暴露。
+
+### Added
+- **插件服务 `reply-judge`**：在 `initialize()` 里通过 `ctx.service.provide()` 注册；
+  契约声明在 `service_protocol.py`（`@service_contract("reply-judge")`），
+  类型存根在 `contract/reply-judge/__init__.pyi`。
+  同一台 AstrBot 里的其它插件可按服务 ID 直接取用，不必各自再实现一套接话逻辑。
+- **判定实现**（`core/reply_judge_service.py`）：走本地信号——明确拒绝、连续自说自话的疲劳、
+  精力低于本会话下限、私聊默认回应、文本点名到本会话昵称、沿用本会话最近一次秘书决策。
+  **零模型调用、只读本地状态**（不写账本、不改状态），单次调用毫秒级完成。
+  没有把握时返回空 dict（不给 `should_reply`），调用方据此回退自己的判断。
+
+### 不变的东西
+- 秘书模型的决策链路（Jev / 混合 / 轻量模型）一行未动；本服务只是把**已有的本地信号**
+  单独整理成一份可对外查询的判定，不参与、也不改变任何一条消息的实际接话行为。
+
 ## 2.9.0 - 2026-12-21
 
 Jev 决策链路从「Jev 决策网关」迁移到 AstrBot 原生判断层（Decision Provider）。
