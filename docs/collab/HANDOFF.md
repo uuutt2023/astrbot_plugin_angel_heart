@@ -146,6 +146,7 @@
 
 | 日期 | 变更 | commit |
 | --- | --- | --- |
+| 2026-12-24 | 修正文档中的插件 ID 表述：宿主插件 ID 全小写（`kawayiyokami/astrbot_plugin_angel_heart`），消费方填混合大小写会被判 `Invalid plugin ID` 并中断绑定 | `a0ce2ea` |
 | 2026-12-23 | 分支统一为 `feat/collab-phase1`（从 `master` 创建）；清理 58 个与协作无关的测试；新增协作开发文档与交接文档 | `0df4738`（docs）、`e139302`（tests） |
 | 2026-12-23（更早） | 提供 `reply-judge` 插件服务（**已在 `master` 上**） | `3da891f` |
 
