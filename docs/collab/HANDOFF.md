@@ -67,8 +67,9 @@
    本分支相对 `master` 只多测试治理与文档。不要以为「切到协作分支才有 reply-judge」。
 3. **`origin` 与 `upstream` remote 指向同一个 fork 地址**：`upstream` **不是**上游作者仓库，
    用它做「与上游对比」会得到错误结论。
-4. **插件 ID = `metadata.yaml` 的 `author/name`** = `kawayiYokami/astrbot_plugin_angel_heart`；
-   消费方（self_learning）填 GitHub 账号名 `uuutt2023` 是错的，会静默回退。
+4. **插件 ID = `metadata.yaml` 的 `author/name` 转小写** = `kawayiyokami/astrbot_plugin_angel_heart`；
+   消费方（self_learning）填 GitHub 账号名 `uuutt2023` 是错的，会静默回退；
+   填成 `kawayiYokami/...`（大小写混合）会被宿主判为 `Invalid plugin ID` 并中断绑定。
 5. **`event.angelheart_context` ≠ `core/angel_heart_context.py::AngelHeartContext`**：
    前者是挂在事件上的 JSON 旁路载荷（`main.py:231-252` 读取，键含 `chat_records` / `secretary_decision` / `error`），
    后者是全局上下文管理器（账本、状态机）。同名极易误读。
@@ -101,7 +102,7 @@
 | 4 | `docker exec astrbot sh -c "cd /AstrBot && python -m pytest data/plugins/astrbot_plugin_angel_heart/tests -q"` | 全部通过 | 缺 `pytest-asyncio` 会出现「async def functions are not natively supported」 |
 | 5 | 宿主机摸底：`python3 -m pytest tests -q -o addopts="" --continue-on-collection-errors` | 缺依赖时与基线一致（59 passed / 39 failed / 2 errors） | 失败数不同 → 有真实回归 |
 | 6 | 把插件目录放进 AstrBot `data/plugins/`，重启 AstrBot | 启动日志出现 `reply-judge` 注册成功 | 旧宿主（<4.30.4）会跳过注册，属正常 |
-| 7 | 在 self_learning 填 `reply_judge_service_provider=kawayiYokami/astrbot_plugin_angel_heart`、`reply_judge_service_id=reply-judge`，打开 `enable_reply_judge_delegation` | self_learning 日志出现 `[服务委托] …reply-judge` | provider 拼写错（填成 `uuutt2023/...` 会静默失败） |
+| 7 | 在 self_learning 填 `reply_judge_service_provider=kawayiyokami/astrbot_plugin_angel_heart`、`reply_judge_service_id=reply-judge`，打开 `enable_reply_judge_delegation` | self_learning 日志出现 `[服务委托] …reply-judge` | provider 拼写错或大小写不对（`uuutt2023/...` 静默失败；`kawayiYokami/...` 被宿主拒绝） |
 | 8 | 群里发一条未被点名的消息，触发 LLM 请求 | self_learning 的好感度分析门控按本插件结论放行 / 拦截 | 服务未注册 → 宿主版本过低 |
 | 9 | 服务不可用演练：临时把 self_learning 的 `reply_judge_service_id` 改错 | 对方回退本地判断，主流程不中断 | 若直接报错说明降级路径被破坏 |
 | 10 | （可选）`COLLAB_REPOS=... bash verification/run_all.sh` | 五个检查点全绿 | 四仓目录需同级 |
@@ -125,7 +126,7 @@
 
 **对方依赖本仓库什么**
 
-- self_learning 通过 `ctx.service.require("kawayiYokami/astrbot_plugin_angel_heart", "reply-judge")`
+- self_learning 通过 `ctx.service.require("kawayiyokami/astrbot_plugin_angel_heart", "reply-judge")`
   调用 `judge_reply(group_id=, user_id=, message=, is_group=)`，
   返回 `should_reply` / `reply_strategy` / `reason` / `confidence`；**没有把握时是 `{}`**，
   对方据此回退到自己的判断逻辑。

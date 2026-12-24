@@ -192,7 +192,11 @@ verdict = await judge_reply(
 `master` 保留不动、不做 force push。
 
 插件 ID 取自 `metadata.yaml` 的 `author/name`，本 fork 保留上游署名，
-因此消费方配置的 provider 仍是 `kawayiYokami/astrbot_plugin_angel_heart`（不是 GitHub 账号名）。
+因此消费方配置的 provider 仍是 `kawayiyokami/astrbot_plugin_angel_heart`（不是 GitHub 账号名）。
+
+宿主会把 `author/name` **转成小写**生成插件 ID（`StarMetadata.plugin_id`），
+`@requires_services` 也会拒绝含大写字母的 ID（`Invalid plugin ID`），
+所以消费方必须填全小写。
 
 协作开发与交接文档：
 

@@ -52,8 +52,12 @@ AngelHeart 在三插件协作里是**「是否接话」的唯一持有者**，�
 > 服务能力本身不是本分支独有。
 
 插件 ID 取自 `metadata.yaml` 的 `author/name`（`author: kawayiYokami`，`name: astrbot_plugin_angel_heart`），
-本 fork 保留上游署名 → 宿主里的插件 ID 是 `kawayiYokami/astrbot_plugin_angel_heart`，
+本 fork 保留上游署名 → 宿主里的插件 ID 是 `kawayiyokami/astrbot_plugin_angel_heart`，
 **不是** GitHub 账号名 `uuutt2023`。消费方（self_learning）配置里必须填前者。
+
+> **必须全小写**：宿主把 `author/name` 转小写生成插件 ID，`@requires_services`
+> 会拒绝含大写字母的 ID（`Invalid plugin ID`），并直接中断服务绑定。
+> 填 `kawayiYokami/...` 就是错的写法。
 
 ## 3. 架构与关键目录
 
@@ -120,7 +124,7 @@ sequenceDiagram
     EA-->>AH: 情感上下文（digest）
     AH->>AH: 秘书 / Jev 决策 → should_reply
     AH-->>U: should_reply=True 才唤醒主模型
-    SL->>AH: ctx.service.require("kawayiYokami/astrbot_plugin_angel_heart", "reply-judge")
+    SL->>AH: ctx.service.require("kawayiyokami/astrbot_plugin_angel_heart", "reply-judge")
     AH-->>SL: {"should_reply": bool}；没把握时 {}
 ```
 
@@ -227,10 +231,10 @@ sequenceDiagram
   - 插件服务 `@service_contract` / `ctx.service` 需要 **AstrBot ≥ 4.30.4**；老宿主上跳过注册，属正常。
   - Jev 判定走宿主原生判断层，需要 **AstrBot ≥ 4.29.4**；更老时回落到秘书模型。
 - 安装：把仓库放进 AstrBot 的 `data/plugins/` 目录由宿主导入。
-  插件 ID = `metadata.yaml` 的 `author/name` = `kawayiYokami/astrbot_plugin_angel_heart`。
+  插件 ID = `metadata.yaml` 的 `author/name` 转小写 = `kawayiyokami/astrbot_plugin_angel_heart`。
 - 依赖：`requirements.txt`（`pydantic`、`mdit_plain`、`Pillow` 等）；测试还需要 `pytest-asyncio`。
 - 需要协作方同时安装才能验证端到端：self_learning（消费 `reply-judge`）。
-  在 self_learning 侧填 `reply_judge_service_provider=kawayiYokami/astrbot_plugin_angel_heart`、
+  在 self_learning 侧填 `reply_judge_service_provider=kawayiyokami/astrbot_plugin_angel_heart`、
   `reply_judge_service_id=reply-judge`，并打开 `enable_reply_judge_delegation`。
 - **测试环境规范（`AGENTS.md` 硬性前置）**：跑任何测试前先 `docker ps` 探查部署环境；
   存在 astrbot 容器时**必须**在容器内跑：
